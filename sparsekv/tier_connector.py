@@ -22,6 +22,7 @@ mirrored block).
 """
 from __future__ import annotations
 
+import concurrent.futures
 import collections
 import dataclasses
 import itertools
@@ -34,6 +35,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from sparsekv import disk_tier
 from sparsekv.tier import (HostKVMirror, HotBuffer, TierScratch, alloc_pinned, copy_blocks, copy_blocks_from_host4,
                            gather_rows_tiered, gather_rows_tiered_global, host_row_width, quant_blocks_to_host4)
 
@@ -302,6 +304,7 @@ class TierRuntime:
         self.stage_serial = self.spill and stage_serial_enabled()
         self._s5_pf = None  # in-flight prefetch: {"key", "l", "rid", "ev", "n"}
         # GDN/mamba checkpoint host store (worker half): per mamba group, per layer state tensor, [slots, ...] pinned
+        self.mamba_item_names = {}
         self.mamba_items: dict[int, list[torch.Tensor]] = {}
         self.mamba_done: set[int] = set()  # G-23: save ids whose GPU->host copy is enqueued (read by the scheduler)
         self.fin_done: set[int] = set()  # G-25: finish-time tail copy ids enqueued (read by the scheduler)
@@ -313,11 +316,15 @@ class TierRuntime:
                 if type(grp.kv_cache_spec).__name__ != "MambaSpec":
                     continue
                 items = []
+                item_names = []
                 for name in grp.layer_names:
                     t = kv_caches.get(name)
                     if t is None:
                         continue
-                    items.extend(t if isinstance(t, (list, tuple)) else [t])
+                    tensors = t if isinstance(t, (list, tuple)) else [t]
+                    items.extend(tensors)
+                    item_names.extend((name, i) for i in range(len(tensors)))
+                self.mamba_item_names[g] = item_names
                 self.mamba_items[g] = items
                 nbk = kv_cache_config.num_blocks
                 # vLLM state tensors may hold several kernel blocks per scheduler block (see
@@ -329,6 +336,7 @@ class TierRuntime:
                 nbytes += sum(h.numel() * h.element_size() for h in self.mamba_host[g])
             _log("tier: mamba checkpoint host store: groups %s, %d slots, %.2f GB pinned (%.1f MB per checkpoint)",
                  sorted(self.mamba_items), ms, nbytes / 1e9, nbytes / ms / 1e6)
+        self.disk_stream = torch.cuda.Stream(device=dev) if self.spill and disk_tier.enabled() else None
         # S4: pinned host ring for host->device uploads (non-blocking; the old pageable copies synced every step)
         self._ring = [[torch.empty(1 << 12, dtype=torch.int64).pin_memory(), None] for _ in range(16)]
         self._ring_i = 0
@@ -671,6 +679,52 @@ class TierRuntime:
             self.free_slots.append(st["slot"])
 
     # ---------------------------------------------------------------- per layer (inside the forward / graphs)
+    def disk_layout(self) -> dict:
+        sk = self.sketch.get(0)
+        lay = {"L": self.L, "HKV": int(self.mirror.hkv), "BS": self.BS, "WH": self.WH, "host4": self.host4,
+               "sketch": None if sk is None else [list(sk[0].shape[1:]), str(sk[0].dtype), list(sk[1].shape[1:]),
+                                                  str(sk[1].dtype)],
+               "mamba_item_names": self.mamba_item_names,
+               "mamba": {g: [(list(h.shape[1:]), str(h.dtype)) for h in hs] for g, hs in sorted(self.mamba_host.items())}}
+        return lay
+
+    def block_kv_parts(self, hb: int) -> list[torch.Tensor]:
+        return [self.mirror.host[l, hb] for l in range(self.L)]
+
+    def sketch_rows_view(self, l: int, hb: int):
+        q8, sc = self.sketch[l]
+        r0 = (self.NB + hb) * self.BS
+        return q8[r0:r0 + self.BS], sc[r0:r0 + self.BS]
+
+    def read_sketch_rows(self, hb: int) -> list[torch.Tensor]:
+        """D2H of block hb's host-region sketch rows (all layers) -> pageable CPU tensors. Caller fenced first."""
+        out = []
+        with torch.cuda.stream(self.disk_stream):
+            for l in range(self.L):
+                q, s_ = self.sketch_rows_view(l, hb)
+                out += [q.to("cpu"), s_.to("cpu")]
+        return out
+
+    def write_sketch_rows(self, hb: int, parts: list[torch.Tensor]) -> None:
+        with torch.cuda.stream(self.disk_stream):
+            try:
+                for l in range(self.L):
+                    q, scale = self.sketch_rows_view(l, hb)
+                    q.copy_(parts[2 * l])
+                    scale.copy_(parts[2 * l + 1])
+            finally:
+                self.disk_stream.synchronize()
+
+    def sketch_part_templates(self) -> list[torch.Tensor]:
+        out = []
+        for l in range(self.L):
+            q, s_ = self.sketch_rows_view(l, 0)
+            out += [torch.empty(q.shape, dtype=q.dtype), torch.empty(s_.shape, dtype=s_.dtype)]
+        return out
+
+    def mamba_slot_parts(self, slot: int) -> list[torch.Tensor]:
+        return [hb[slot] for g in sorted(self.mamba_host) for hb in self.mamba_host[g]]
+
     def _spilled(self, group, block_table, seq_lens, slots):
         """Blocks to read from host: host-mapped and (null in the GPU table, or outside sink + tail)."""
         b = self.barange[: block_table.shape[1]][None, :]
@@ -1790,6 +1844,10 @@ class HostCache:
     def lookup(self, h):
         return None if h is None else self.h2b.get(h)
 
+    def avail(self) -> int:
+        """host-pool guard: blocks an alloc can still get (free + unreferenced cached)."""
+        return len(self.free) + len(self.lru)
+
     def acquire(self, hb: int) -> None:
         if self.ref[hb] == 0:
             self.lru.pop(hb, None)
@@ -1823,6 +1881,15 @@ class HostCache:
             else:
                 self.free.append(hb)
 
+    def publish(self, hb: int, h) -> bool:
+        """S6: make an unhashed block (filled from disk) a prefix-cache entry under h. False if h is already cached
+        by another block (then the caller just releases hb)."""
+        if h is None or h in self.h2b:
+            return False
+        self.h2b[h] = hb
+        self.b2h[hb] = h
+        return True
+
     def pin(self, hb: int) -> None:
         """s9: hold a cached block out of LRU eviction (an extra reference that no request owns)."""
         if self.ref[hb] == 0:
@@ -1853,6 +1920,8 @@ class MambaHostStore:
         # recycled before an idle agent's only checkpoint (whose loss costs a full re-prefill).
         self.evict_superseded = os.environ.get("SPARSE_TIER_MAMBA_EVICT_SUPERSEDED", "0") == "1"
         self.sup: dict = {}
+        self.pinned = {}
+        self.retired = set()
 
     def lookup(self, h):
         s = self.h2s.get(h)
@@ -1860,12 +1929,12 @@ class MambaHostStore:
             self.h2s.move_to_end(h)
         return s
 
-    def _victim(self):
+    def _victim(self, avoid=()):
         """The key to evict: with superseded-first on, the oldest unpinned state that has a live deeper state on its
         chain; otherwise (or if there is none) the oldest unpinned state."""
         if self.evict_superseded and self.sup:
             for k in self.h2s:
-                if k in self.kept:
+                if k in self.kept or self.h2s[k] in avoid or self.h2s[k] in self.pinned:
                     continue
                 deeper = self.sup.get(k)
                 if deeper:
@@ -1874,7 +1943,37 @@ class MambaHostStore:
                         self.stats["evict_superseded"] = self.stats.get("evict_superseded", 0) + 1
                         return k
                     del self.sup[k]
-        return next((k for k in self.h2s if k not in self.kept), None)
+        return next((k for k in self.h2s if k not in self.kept and self.h2s[k] not in self.pinned and self.h2s[k] not in avoid), None)
+
+    def pin(self, slot: int, d: int = 1) -> None:
+        self.pinned[slot] = self.pinned.get(slot, 0) + d
+        if self.pinned[slot] <= 0:
+            del self.pinned[slot]
+            if slot in self.retired:
+                self.retired.remove(slot)
+                self.free.append(slot)
+
+    def alloc_for_load(self, avoid=()):
+        busy = set(avoid) | {s for s, _, _ in self.pending_saves}
+        slot = next((s for s in reversed(self.free) if s not in busy), None)
+        if slot is not None:
+            self.free.remove(slot)
+        else:
+            victim = self._victim(busy)
+            if victim is None:
+                return None
+            slot = self.h2s.pop(victim)
+            self.sup.pop(victim, None)
+            self.stats["evict"] += 1
+        self.pin(slot)
+        return slot
+
+    def publish(self, h, slot):
+        if h in self.h2s:
+            self.free.append(slot)
+        else:
+            self.h2s[h] = slot
+        self.pin(slot, -1)
 
     def save(self, h, blocks: dict, ancestors=None) -> int | None:
         """Register h -> slot and queue the GPU->host copy; returns its save id (None if h is already stored).
@@ -1911,7 +2010,10 @@ class MambaHostStore:
             return False
         del self.h2s[h]
         self.sup.pop(h, None)
-        self.free.append(slot)
+        if slot in self.pinned:
+            self.retired.add(slot)
+        else:
+            self.free.append(slot)
         return True
 
 
@@ -2199,13 +2301,46 @@ class HostTierConnector(KVConnectorBase_V1, SupportsHMA):
     # ---- scheduler side
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
         self.req_obj[request.request_id] = request
+        if getattr(self, "_disk_waiting_for_runtime", False):
+            self._disk_init()
+        if getattr(self, "disk", None) is not None:
+            return self._disk_match(request, int(num_computed_tokens))
         return 0, False
 
     def update_state_after_alloc(self, request, blocks, num_external_tokens):
         self.req_obj[request.request_id] = request
+        self._prehold_hits(request)
         return None
 
+    def _prehold_hits(self, request):
+        """guard fix 2: an admitted request's host prefix hits get a reference NOW (vLLM counted them as computed
+        when it admitted the request); _plan_req drops this hold once it holds its own. Without it, a disk restore
+        started later in the same scheduling pass could evict them -> 'copy of a null block'."""
+        if os.environ.get("SPARSE_TIER_HOST_GUARD", "1") != "1" or self.hc is None:
+            return
+        rid = request.request_id
+        self._release_prehold(rid)
+        hashes = getattr(request, "block_hashes", None) or []
+        held = []
+        nb = int(getattr(request, "num_tokens", 0)) // self.bs
+        for b in range(nb):
+            hb = self.hc.lookup(self._bhash(hashes, b))
+            if hb is None:
+                break  # a prefix hit is contiguous from block 0
+            self.hc.pin(hb)
+            held.append(hb)
+        if held:
+            if not hasattr(self, "_prehold"):
+                self._prehold = {}
+            self._prehold[rid] = held
+
+    def _release_prehold(self, rid):
+        for hb in getattr(self, "_prehold", {}).pop(rid, ()):
+            self.hc.release(hb)
+
     def _drop_req(self, rid):
+        if getattr(self, "_prehold", None):
+            self._release_prehold(rid)
         st = self.sreq.pop(rid, None)
         if st is not None and self.hc is not None:
             # G-25: release deepest blocks first, so LRU eviction of the host pool trims a cached prefix from its
@@ -2248,6 +2383,7 @@ class HostTierConnector(KVConnectorBase_V1, SupportsHMA):
                     st["host"][b] = hb
                     maps.append((b, hb))
                     meta.nhit += 1
+        self._release_prehold(rid)  # guard fix 2: own references are taken; drop the admission hold
         eligible = max(0, (nc - self.margin) // self.bs)
         for b in range(st["mirrored"], eligible):
             if b in st["host"]:
@@ -2258,21 +2394,49 @@ class HostTierConnector(KVConnectorBase_V1, SupportsHMA):
                 self.hc.acquire(hb)
                 maps.append((b, hb))
             else:
-                hb = self.hc.alloc(h)
+                try:
+                    hb = self.hc.alloc(h)
+                except MemoryError:
+                    # host-pool guard, safety net (never crash on exhaustion): stop mirroring at block b. Blocks
+                    # without a host copy are never spilled from the GPU (G-16 safe bound), so pressure lands on the
+                    # GPU pool, vLLM preempts, and a preempted request gives its host blocks back (_release_preempted).
+                    self._host_starved(rid, b)
+                    st["mirrored"] = max(st["mirrored"], b)
+                    return
                 maps.append((b, hb))
                 copies.append((b, hb))
             st["host"][b] = hb
         st["mirrored"] = max(st["mirrored"], eligible)
+
+    def _host_starved(self, rid, b):
+        self.host_starved = getattr(self, "host_starved", 0) + 1
+        n = self.host_starved
+        if n <= 10 or n % 1000 == 0:
+            _log("tier: host pool exhausted: request %s mirrored up to block %d only (starved %d times); "
+                 "it waits for GPU-side preemption instead of crashing", rid, b, n)
+
+    def _release_preempted(self, rid):
+        """host-pool guard: a preempted request gives its host blocks back (they stay prefix-cached, LRU-evictable,
+        so a resume still hits them unless the pool needed them). Its next incarnation is planned as new."""
+        if os.environ.get("SPARSE_TIER_HOST_GUARD", "1") != "1" or rid not in self.sreq:
+            return
+        n = len(self.sreq[rid]["host"])
+        self._drop_req(rid)
+        self.safe.pop(rid, None)
+        self.host_released = getattr(self, "host_released", 0) + n
 
     def build_connector_meta(self, scheduler_output):
         so = scheduler_output
         so.has_sync_kv_loads = True  # run start_load_kv BEFORE the forward
         # the worker needs this step's scheduler output (V2 pre_forward does not forward it to start_load_kv)
         meta = HostTierMeta(so=so)
+        if getattr(self, "disk", None) is not None:
+            self._disk_poll(so)
         if self.hc is not None:
             for rid in getattr(so, "preempted_req_ids", None) or ():
                 self.preempted += 1
                 _log("tier: request %s preempted (total %d)", rid, self.preempted)
+                self._release_preempted(rid)
             for nr in so.scheduled_new_reqs:
                 if nr.req_id in self.sreq:  # V2 runner: a resumed (preempted) request comes back as new
                     _log("tier: request %s re-admitted after preemption with %d computed tokens (prefix/host hit)",
@@ -2463,6 +2627,10 @@ class HostTierConnector(KVConnectorBase_V1, SupportsHMA):
         cid = self._fin_next
         self._fin_next += 1
         self._fholds[cid] = held
+        if getattr(self, "disk", None) is not None and self.disk_cfg["write"] != "gdn":
+            for hb in hids:
+                self.hc.pin(hb)
+            self._fholds_h[cid] = list(hids)
         self._fin_pending.append((cid, gids, hids))
         self.fin_mirrored = getattr(self, "fin_mirrored", 0) + len(gids)
         if os.environ.get("SPARSE_TIER_DEBUG", "0") == "1" or self.fin_mirrored == len(gids):
@@ -2477,6 +2645,8 @@ class HostTierConnector(KVConnectorBase_V1, SupportsHMA):
         for cid in done:
             _RT.fin_done.discard(cid)
             self._block_pool.free_blocks(self._fholds.pop(cid))
+            for hb in getattr(self, "_fholds_h", {}).pop(cid, ()):
+                self.hc.release(hb)
         if len(self._fholds) > 64:
             _log("tier: WARNING %d finish-time tail copies still held (worker not running steps?)", len(self._fholds))
 
@@ -2561,6 +2731,421 @@ class HostTierConnector(KVConnectorBase_V1, SupportsHMA):
         self.hc.stats["pinned_blocks"] = sum(len(v[0]) for v in pins.values())
         _log("tier: released pinned warm prefix (%d tokens)", boundary)
 
+    def _disk_init(self) -> None:
+        """SPARSE_TIER_DISK_DIR set: create the disk store. Needs the same-process worker runtime (UniProc, like the
+        host GDN restore, G-21) because the IO threads read/write the pinned host mirror, GDN slots and sketch rows."""
+        self.disk = None
+        self._disk_waiting_for_runtime = False
+        if not disk_tier.enabled():
+            return
+        if self.hc is None or _MAMBA_HOST is None:
+            _log("tier: disk tier DISABLED: needs SPILL, a same-process tier runtime and the host GDN store "
+                 "(hc %s, runtime %s, gdn store %s)", self.hc is not None, _RT is not None, _MAMBA_HOST is not None)
+            return
+        if _RT is None or len(_RT.sketch) != _RT.L:
+            self._disk_waiting_for_runtime = True
+            return
+        if _RT.disk_stream is None or not _RT.mamba_host:
+            return
+        c = disk_tier.cfg()
+        if self.hash_k != 1 or not os.environ.get("SPARSE_TIER_DISK_REVISION"):
+            _log("tier: disk tier needs aligned block hashes and SPARSE_TIER_DISK_REVISION identifying weights, draft and runtime")
+            return
+        self._fholds_h = {}
+        mc = self._vllm_config.model_config
+        cc = self._vllm_config.cache_config
+        try:
+            from vllm.v1.core.kv_cache_utils import get_none_hash_seed
+            seed = get_none_hash_seed()
+        except ImportError:
+            _log("tier: parking needs the engine resolved prefix hash seed")
+            return
+        algo = getattr(cc, "prefix_caching_hash_algo", "?")
+        if algo in ("xxhash", "xxhash_cbor") and not os.environ.get("PYTHONHASHSEED"):
+            _log("tier: disk tier DISABLED: prefix hash %s with a random NONE_HASH seed is not stable across restarts "
+                 "(set PYTHONHASHSEED or use sha256)", algo)
+            return
+        cfgjson = os.path.join(str(mc.model), "config.json")
+        bp = os.environ.get("SPARSE_BASIS", "")
+        import hashlib
+
+        def sha(path):
+            try:
+                with open(path, "rb") as f:
+                    return hashlib.file_digest(f, "sha256").hexdigest()
+            except OSError:
+                return None
+        fp = {"engine": "s13-dc9db76", "revision": os.environ["SPARSE_TIER_DISK_REVISION"], "model": str(mc.model), "config_sha": sha(cfgjson), "quant": str(getattr(mc, "quantization", None)),
+              "dtype": str(mc.dtype), "kv_cache_dtype": str(cc.cache_dtype), "block_size": self.bs,
+              "hash_algo": algo, "hash_seed": seed, "hash_k": self.hash_k, "basis_sha": sha(bp),
+              "sparse_layers": sparse_layer_ids(), "layout": _RT.disk_layout(),
+              "sketch_bits": os.environ.get("SPARSE_SKETCH_BITS", "8")}
+        if not fp["basis_sha"] or not fp["config_sha"]:
+            _log("tier: parking needs identifiable sketch basis and model config")
+            return
+        try:
+            self.disk = disk_tier.DiskStore(c["dir"], int(c["gb"] * 1e9), fp, verify=True, fsync=c["fsync"],
+                                            peer_root=c["peer_dir"], retain_bytes=int(c["retain_gb"] * 1e9))
+        except (OSError, RuntimeError) as exc:
+            _log("tier: disk parking unavailable: %s", exc)
+            return
+        self.disk_io = disk_tier.DiskIO(c["threads"])
+        self.disk_cfg = c
+        self._dwrites: list = []  # (future, [hb held], [gdn slots pinned])
+        self._dloads: dict[str, dict] = {}  # rid -> resume state
+        self._disk_parked: set[str] = set()  # valid archive plan waiting for the reader
+        _log("tier: disk tier ON: %s (%d entries, %.1f / %.0f GB), min gain %d tokens, %d IO threads, write %s; "
+             "%d retained contexts hold %.1f of at most %.1f GB",
+             self.disk.dir, len(self.disk.idx), self.disk.bytes / 1e9, c["gb"], c["min_tokens"], c["threads"], c["write"],
+             len(self.disk.leases), self.disk.stats["retain_bytes"] / 1e9, self.disk.retain_bytes / 1e9)
+
+    def _gdn_hash(self, req, d: int):
+        """Key the MambaHostStore uses for the checkpoint at boundary d * BS (same expression as _save_mamba_offers)."""
+        return req.block_hashes[d - 1] if 0 < d <= len(req.block_hashes) else None
+
+    def _disk_match(self, request, local: int):
+        """Scheduler: called for a waiting request after vLLM's own prefix lookup (GPU + host cache). If disk holds a
+        longer chain ending at a GDN checkpoint, start loading it into the host pool and return None (= 'skip this
+        request for now'; vLLM keeps it waiting and asks again next step). When the load has been published, the next
+        lookup is a plain host-cache hit (existing path, incl. the host GDN restore) and we return (0, False)."""
+        rid = request.request_id
+        self._disk_parked.discard(rid)
+        st = self._dloads.get(rid)
+        if st is not None:
+            if st["state"] == "loading":
+                return None, False
+            return 0, False  # done / failed / declined: never retry within one request incarnation
+        bs = self.bs
+        hashes = request.block_hashes
+        nb = (int(request.num_prompt_tokens) - 1) // bs
+        keys = [self._bhash(hashes, b) for b in range(nb)]
+        kx = [None if k is None else disk_tier.key_hex(k) for k in keys]
+        ms = _MAMBA_HOST
+
+        # An S13 decode-boundary save may still be cancelled at request finish.
+        tentative = {h for ds in getattr(self, "_dec", {}).values() for h, _, _ in ds["pending"].values()}
+
+        def gdn_at(b):
+            h = self._gdn_hash(request, b + 1)
+            return h is not None and h not in tentative and (h in ms.h2s or self.disk.has("gdn", disk_tier.key_hex(h)))
+
+        def in_ram(b):
+            return keys[b] in self.hc.h2b
+        checkpoint_only = self.disk_cfg["write"] == "gdn"
+        if checkpoint_only and any(not in_ram(b) for b in range(min(local // bs, nb))):
+            self._dloads[rid] = {"state": "declined"}
+            return 0, False
+
+        def on_disk(b):
+            return not checkpoint_only and kx[b] is not None and self.disk.has("kv", kx[b])
+
+        plan = disk_tier.plan_resume(kx, local // bs, in_ram, on_disk, gdn_at, nb,
+                                     max(1, -(-self.disk_cfg["min_tokens"] // bs)))
+        if plan is None:
+            self._dloads[rid] = {"state": "declined"}
+            return 0, False
+        d, load = plan
+        if any(job.get("state") == "loading" for job in self._dloads.values()):
+            self._disk_parked.add(rid)
+            # Re-run ordinary prefix lookup after the in-flight restore publishes.
+            return None, False
+        resident = [self.hc.lookup(h) for h in keys[:d]]
+        new_pins = sum(hb is not None and self.hc.ref[hb] == 0 for hb in resident)
+        available = len(self.hc.free) + len(self.hc.lru) - new_pins - len(load)
+        if available < self._disk_host_reserve(rid):
+            self._dloads[rid] = {"state": "declined"}
+            self.disk.stats["declined_nohost"] += 1
+            return 0, False
+        holds, hbs = [], []
+        try:
+            for b in range(d):  # RAM-resident chain blocks must survive our own allocations
+                hb = self.hc.lookup(keys[b])
+                if hb is not None:
+                    self.hc.pin(hb)
+                    holds.append(hb)
+            for _ in load:
+                hb = self.hc.alloc(None)
+                hbs.append(hb)
+        except MemoryError:
+            for hb in holds + hbs:
+                self.hc.release(hb)
+            self._dloads[rid] = {"state": "declined"}
+            self.disk.stats["declined_nohost"] += 1
+            return 0, False
+        gh = self._gdn_hash(request, d)
+        gslot = None
+        if gh not in ms.h2s:
+            gslot = ms.alloc_for_load(avoid={s for _, s, _, _ in getattr(_RT, "_msave_q", [])})
+            if gslot is None:
+                for hb in holds + hbs:
+                    self.hc.release(hb)
+                self._dloads[rid] = {"state": "declined"}
+                return 0, False
+            gpin = None
+        else:
+            gpin = ms.h2s[gh]
+            ms.pin(gpin)
+        fence = torch.cuda.Event()
+        fence.record(torch.cuda.current_stream(_RT.dev))
+        job = {"rid": rid, "keys": [keys[b] for b in load], "kx": [kx[b] for b in load], "hbs": hbs, "holds": holds,
+               "gh": gh, "gx": disk_tier.key_hex(gh), "gslot": gslot, "d": d, "t0": __import__("time").time(),
+               "gpin": gpin, "state": "loading", "chain": kx[:d]}
+        job["fut"] = self.disk_io.coord(self._disk_load_job, job, fence)
+        self._dloads[rid] = job
+        self.disk.stats["resume_started"] += 1
+        _log("tier: disk resume %s: local hit %d -> %d tokens, %d blocks from disk%s", rid, local, d * bs, len(load),
+             "" if gslot is None else " + GDN checkpoint")
+        return None, False
+
+    def _disk_load_job(self, job, fence) -> bool:
+        """IO thread: fill the allocated host blocks / GDN slot from disk, then the sketch rows (H2D)."""
+        fence.synchronize()
+        tmpl = _RT.sketch_part_templates() if job["hbs"] else []
+
+        @torch.inference_mode()
+        def one(i):
+            sk = [torch.empty_like(t) for t in tmpl]
+            ok = self.disk.read_into("kv", job["kx"][i], _RT.block_kv_parts(job["hbs"][i]) + sk)
+            if ok:
+                _RT.write_sketch_rows(job["hbs"][i], sk)
+            return ok
+        readers = self.disk_io.read_many([lambda i=i: one(i) for i in range(len(job["hbs"]))])
+        # A failed reader must not return its reserved blocks to the scheduler
+        # while a sibling still writes the same job's host or sketch rows.
+        if readers:
+            concurrent.futures.wait(readers)
+        oks = [reader.result() for reader in readers]
+        if job["gslot"] is not None:
+            oks.append(self.disk.read_into("gdn", job["gx"], _RT.mamba_slot_parts(job["gslot"])))
+        return all(oks)
+
+    def _disk_poll(self, so) -> None:
+        """Scheduler, every step: publish finished resumes, release finished persists, drop resume holds of requests
+        that were admitted (their own prefix hit took references) or that waited too long."""
+        import time as _t
+        if getattr(self, "_dpending", None):
+            fin = ({hb for _, _, hids in self._fin_pending for hb in hids}
+                   | {hb for v in getattr(self, "_fholds_h", {}).values() for hb in v})
+            wait = []
+            pending_slots = {slot for slot, _, _ in _MAMBA_HOST.pending_saves}
+            pending_slots.update(slot for _, slot, _, _ in getattr(_RT, "_msave_q", ()))
+            for items, gdn in self._dpending:
+                if any(hb in fin for *_, hb in items) or any(slot in pending_slots for _, slot in gdn):
+                    wait.append((items, gdn))
+                else:
+                    self._disk_submit_persist(items, gdn)
+            self._dpending = wait
+        keep = []
+        for fut, hbs, slots in self._dwrites:
+            if not fut.done():
+                keep.append((fut, hbs, slots))
+                continue
+            for hb in hbs:
+                self.hc.release(hb)
+            for sl in slots:
+                _MAMBA_HOST.pin(sl, -1)
+            if fut.exception() is not None:
+                self.disk.stats["write_fail"] += 1
+                _log("tier: disk persist failed: %r", fut.exception())
+            else:
+                _log("tier: disk persist complete: %d bytes, %d KV blocks and %d GDN checkpoints requested",
+                     fut.result(), len(hbs), len(slots))
+        self._dwrites = keep
+        admitted = {nr.req_id for nr in so.scheduled_new_reqs}
+        for rid, job in list(self._dloads.items()):
+            if job.get("state") == "loading" and job["fut"].done():
+                if job.get("cancelled"):
+                    self._disk_release_resume(rid, failed=True)
+                    del self._dloads[rid]
+                    continue
+                error = job["fut"].exception()
+                ok = error is None and job["fut"].result()
+                if ok:
+                    for h, hb in zip(job["keys"], job["hbs"]):
+                        if not self.hc.publish(hb, h):
+                            live = self.hc.lookup(h)
+                            self.hc.pin(live)
+                            job["holds"].append(live)
+                    if job["gslot"] is not None:
+                        _MAMBA_HOST.publish(job["gh"], job["gslot"])
+                        job["gslot"] = None
+                        job["gpin"] = _MAMBA_HOST.h2s[job["gh"]]
+                        _MAMBA_HOST.pin(job["gpin"])
+                    self.disk.touch_chain(job["chain"])
+                    if self.disk.peer is not None:
+                        _log("tier: peer archive cumulative: %d KV blocks, %d GDN, %d bytes",
+                             self.disk.stats["peer_read_kv"], self.disk.stats["peer_read_gdn"],
+                             self.disk.stats["peer_read_bytes"])
+                    job["state"] = "done"
+                    job["t_done"] = _t.time()
+                    self.disk.stats["resume_done"] += 1
+                    _log("tier: disk resume %s ready: %d blocks in %.2f s", rid, len(job["hbs"]), _t.time() - job["t0"])
+                else:
+                    self._disk_release_resume(rid, failed=True)
+                    self.disk.stats["resume_failed"] += 1
+                    _log("tier: disk resume %s FAILED (%s); recompute", rid, repr(error) if error else getattr(self.disk, "last_error", "read or fence failed"))
+            elif job.get("state") == "done" and (rid in admitted or _t.time() - job["t_done"] > self.disk_cfg["hold_s"]):
+                self._disk_release_resume(rid)
+
+    def _disk_release_resume(self, rid, failed: bool = False) -> None:
+        """Drop a resume's host-block holds / GDN pin (admitted, finished, timed out or failed). A job whose IO is
+        still running is left alone; _disk_poll calls this again when it completes."""
+        job = self._dloads.get(rid)
+        if job is None or "hbs" not in job:
+            if job is not None and job.get("state") == "declined" and rid not in self.req_obj:
+                self._dloads.pop(rid, None)
+            return
+        if job.get("released") or (job["state"] == "loading" and not job["fut"].done()):
+            return
+        for hb in job["holds"] + job["hbs"]:
+            self.hc.release(hb)  # published blocks go to the LRU (cached), unpublished ones back to the free list
+        if job["gslot"] is not None:  # never published (failed): back to the free list
+            _MAMBA_HOST.pin(job["gslot"], -1)
+            _MAMBA_HOST.free.append(job["gslot"])
+            job["gslot"] = None
+        if job["gpin"] is not None:
+            _MAMBA_HOST.pin(job["gpin"], -1)
+            job["gpin"] = None
+        job["released"] = True
+        if failed:
+            job["state"] = "failed"
+
+    def has_pending_push_work(self) -> bool:
+        # V2 no_forward still invokes this connector on an empty scheduler step.
+        return bool(getattr(self, "_dpending", ()) or getattr(self, "_dwrites", ())
+                    or getattr(self, "_fholds_h", {})
+                    or any(job.get("state") == "loading" for job in getattr(self, "_dloads", {}).values()))
+
+    def _disk_host_reserve(self, exclude_rid):
+        reserve = self.disk_cfg.get("reserve_blocks", 16)
+        demand = 0
+        for rid, state in self.sreq.items():
+            if rid == exclude_rid or rid not in self.req_obj:
+                continue
+            request = self.req_obj[rid]
+            max_tokens = getattr(getattr(request, "sampling_params", None), "max_tokens", 0) or 0
+            limit = min(self._vllm_config.model_config.max_model_len, request.num_prompt_tokens + max_tokens)
+            demand += max(0, -(-limit // self.bs) - len(state["host"]))
+        return max(reserve, demand)
+
+    def _disk_persist(self, request) -> None:
+        """request_finished: write this request's host blocks (and its prompt-end GDN checkpoints) that are not on
+        disk yet. Write-through at finish; blocks shared with an earlier persist are skipped (same key). The host
+        blocks / GDN slots are held until the writer is done, so they cannot be re-allocated under it."""
+        mode = self.disk_cfg["write"]
+        if mode not in ("finish", "gdn"):
+            return
+        rid = request.request_id
+        try:
+            want = self._disk_lease_wanted(rid)
+        except Exception as exc:  # noqa: BLE001  a lease is an extra: it must never stop a request from finishing
+            want = None
+            _log("tier: lease request for %s not read: %r", rid, exc)
+        writers = max(1, int(os.environ.get("SPARSE_TIER_DISK_PENDING_WRITES", "1")))
+        # A retained context is written even when the writers are busy (skipping is how a context goes missing), within
+        # bounds: every pending write pins host blocks and checkpoint slots.
+        busy = len(getattr(self, "_dpending", ())) + len(self._dwrites)
+        if busy >= writers and (want is None or busy >= writers + 4):
+            self.disk.stats["persist_skipped_busy"] += 1
+            return
+        st, req = self.sreq.get(rid), self.req_obj.get(rid)
+        if req is not None and want is not None:
+            try:
+                self._disk_retain(req, want)
+            except Exception as exc:  # noqa: BLE001
+                _log("tier: lease for %s not taken: %r", rid, exc)
+        if req is None or (mode == "finish" and (st is None or not st["host"])):
+            return
+        items = []
+        # Blocks past the prompt hold the model's own output. A later request can resume from them only if it repeats that
+        # output token for token, which a client that reasons before it answers never does (reasoning is not sent back):
+        # writing them fills the shelf with data nothing reads. SPARSE_TIER_DISK_PROMPT_ONLY=1 shelves prompt blocks only.
+        last = int(req.num_prompt_tokens) // self.bs if os.environ.get("SPARSE_TIER_DISK_PROMPT_ONLY", "0") == "1" else None
+        for b, hb in sorted(st["host"].items()) if mode == "finish" else ():
+            if last is not None and b >= last:
+                break
+            h = self._bhash(req.block_hashes, b)
+            if h is None:
+                break
+            k = disk_tier.key_hex(h)
+            # A lease protects this shelf only: what a retained context has on the peer's shelf is written here too.
+            if (("kv", k) not in self.disk.idx) if want is not None else not self.disk.has("kv", k):
+                parent = disk_tier.key_hex(self._bhash(req.block_hashes, b - 1)) if b else None
+                items.append((k, parent, b, hb))
+        gdn = []
+        nbp = int(req.num_prompt_tokens) // self.bs
+        boundaries = set(range(nbp, max(0, nbp - 3), -1))
+        for h, slot, boundary in getattr(self, "_dec", {}).get(rid, {}).get("done", []):
+            if _MAMBA_HOST.h2s.get(h) == slot and self._gdn_hash(req, boundary // self.bs) == h:
+                boundaries.add(boundary // self.bs)
+        for d in sorted(boundaries):
+            h = self._gdn_hash(req, d)
+            k = disk_tier.key_hex(h) if h is not None else None
+            if k is not None and h in _MAMBA_HOST.h2s and (
+                    (("gdn", k) not in self.disk.idx) if want is not None else not self.disk.has("gdn", k)):
+                gdn.append((k, _MAMBA_HOST.h2s[h]))
+        if not items and not gdn:
+            return
+        if items:
+            held = {hb for *_, hb in items}
+            available = len(self.hc.free) + len(self.hc.lru)
+            available += sum(hb not in held and self.hc.ref[hb] == 1 for hb in st["host"].values())
+            if available < self._disk_host_reserve(rid):
+                self.disk.stats["persist_skipped_pressure"] += 1
+                return
+        for *_, hb in items:
+            self.hc.pin(hb)
+        for _, sl in gdn:
+            _MAMBA_HOST.pin(sl)
+        # Empty engine steps finish outstanding tail mirrors before the writer reads them.
+        self._dpending = getattr(self, "_dpending", [])
+        self._dpending.append((items, gdn))
+        self.disk.stats["persist_blocks"] += len(items)
+
+    def _disk_lease_wanted(self, rid):
+        """The lease the gateway asked for with this request, if any (disk_tier: leases/wanted/<request id>.json).
+        The engine's id is the gateway's with a prefix and, on newer servers, a random suffix."""
+        core = rid[len("chatcmpl-"):] if isinstance(rid, str) and rid.startswith("chatcmpl-") else rid
+        if not isinstance(core, str) or not hasattr(self.disk, "wanted"):
+            return None
+        short = re.fullmatch(r"(.+)-[0-9a-f]{8}", core)
+        for name in ((short[1],) if short else ()) + (core,):
+            want = self.disk.wanted(name)
+            if want is not None:
+                return want
+        return None
+
+    def _disk_retain(self, req, want) -> None:
+        """Hold the finished request's prompt chain on the shelf for its context (see disk_tier: retained contexts)."""
+        keys = []
+        for b in range(int(req.num_prompt_tokens) // self.bs):
+            h = self._bhash(req.block_hashes, b)
+            if h is None:
+                break
+            keys.append(disk_tier.key_hex(h))
+        if not keys:
+            return
+        about = {k: want[k] for k in ("class", "session") if isinstance(want.get(k), str)}
+        held = self.disk.retain(want["context"], keys, want["ttl_s"], tokens=len(keys) * self.bs, **about)
+        if not held:
+            _log("tier: lease NOT taken for %s (%d blocks): larger than the %.1f GB all retained contexts may hold, "
+                 "or its file could not be written", about.get("session") or want["context"], len(keys),
+                 self.disk.retain_bytes / 1e9)
+
+    def _disk_submit_persist(self, items, gdn) -> None:
+        fence = torch.cuda.Event()
+        fence.record(torch.cuda.current_stream(_RT.dev))
+
+        def job():
+            fence.synchronize()
+            n = 0
+            for k, parent, b, hb in items:
+                n += self.disk.write("kv", k, _RT.block_kv_parts(hb) + _RT.read_sketch_rows(hb), parent, b)
+            for k, sl in gdn:
+                n += self.disk.write("gdn", k, _RT.mamba_slot_parts(sl))
+            return n
+        self._dwrites.append((self.disk_io.write(job), [hb for *_, hb in items], [sl for _, sl in gdn]))
+
     def request_finished(self, request, block_ids):
         # G-23: a finished request's last step is already enqueued, so its checkpoints are final: copy its pending
         # saves now (same process/stream) and drop the holds, so idle engines do not keep blocks pinned (and
@@ -2575,7 +3160,20 @@ class HostTierConnector(KVConnectorBase_V1, SupportsHMA):
                 _MAMBA_HOST.stats["flushed_at_finish"] += len(pending)
             _RT.run_saves_now(lambda s, i: i in mine)
             self._release_mamba_holds()
+        if getattr(self, "_disk_waiting_for_runtime", False):
+            self._disk_init()
         self._mirror_tail_at_finish(request, block_ids)
+        if getattr(self, "disk", None) is not None:
+            self._disk_persist(request)
+            rid = request.request_id
+            self._disk_parked.discard(rid)
+            self._disk_release_resume(rid)
+            job = self._dloads.get(rid)
+            if job is not None:
+                if job.get("released") or "hbs" not in job:
+                    self._dloads.pop(rid, None)
+                else:
+                    job["cancelled"] = True
         self._maybe_pin_prefix(request)
         self.freed.pop(request.request_id, None)
         self.safe.pop(request.request_id, None)
@@ -2638,6 +3236,8 @@ class HostTierConnector(KVConnectorBase_V1, SupportsHMA):
         _log("tier: SPILL scheduler hook on KV group %d (%s): frees blocks [%d, (processed-%d)//%d), policy %s "
              "(watermark %d free blocks); host prefix cache %s (%d host blocks)", g, type(mgr).__name__, sink_blocks,
              tail, bs, policy, wm, hit, self.hc.n if self.hc else -1)
+
+        self._disk_init()
 
     # ---- worker side
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):

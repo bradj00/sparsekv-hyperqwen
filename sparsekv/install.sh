@@ -27,7 +27,7 @@
 set -euo pipefail
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd -- "$HERE/.." && pwd)
-RUNTIME_FILES=(__init__.py ref.py triton_ops.py tier.py tier_connector.py sched.py)
+RUNTIME_FILES=(__init__.py ref.py triton_ops.py tier.py disk_tier.py tier_connector.py sched.py)
 PTHFA_PATCH="$HERE/patches/pthfa-sparse-kv.patch"
 
 usage() { sed -n '2,6p' "$0" >&2; exit 2; }

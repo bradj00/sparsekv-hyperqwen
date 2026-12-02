@@ -5,6 +5,21 @@ cards (RTX 3090 Ti on PCIe x16, RTX 3090 on x4), each serving 4 × 250K agents. 
 limit. Both cards are power-bound in prefill, so absolute prefill times depend on the power limit. Per-test method and
 tables: [`eval/prefill/README.md`](../eval/prefill/README.md).
 
+## v1.3 (2026-12-02): NVMe session shelf, retained contexts, host-pool guard
+
+Details, knobs and numbers: [`v13-shelf-guard.md`](v13-shelf-guard.md).
+
+- **NVMe session shelf** (opt-in, `SPARSE_TIER_DISK_DIR` + `SPARSE_TIER_DISK_REVISION`): finished requests park their
+  host KV blocks and recurrent checkpoints on local disk; a returning agent whose context left host RAM is restored
+  (p50 3-5 s for a 150-260 block context) instead of recomputed. With 8 slots per card and the shelf, 8 agents per card
+  wait 12.5 s for their returning first token instead of 209 s (4 slots, no shelf), at 282 vs 221 tok/s decode.
+- **Retained contexts** (opt-in): client-declared long-lived contexts are kept on the shelf under a lease.
+- **Host-pool guard** (`SPARSE_TIER_HOST_GUARD`, code default **on**, an exception to the v1.2 rule because it replaces a
+  crash): admission holds requests that would not fit the host pool, exhaustion no longer raises
+  `host KV pool exhausted` (the engine died), and admitted prefix hits are pinned so a same-step disk restore cannot
+  evict them. With more slots than the host pool holds at full depth, deep agents gain nothing: size
+  `SPARSE_TIER_HOST_GB` to slots x typical context.
+
 ## v1.2 (2026-11-11): more agents per card, a larger draft vocabulary, reproducible builds
 
 v1.2 comes out of a two-day pass over everything that might make this stack faster on two 24 GB cards. The working

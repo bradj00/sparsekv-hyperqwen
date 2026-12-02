@@ -19,7 +19,68 @@ Still a vLLM patch, not this class: the short-request bypass hook inside Schedul
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
 
+import os
+
 from sparsekv import tier_connector as _tc
+
+
+def _guard_need(req, held_blocks, bs, max_len, reserve):
+    """Host blocks a request still needs: its tokens now plus up to `reserve` more output tokens, minus held."""
+    out = int(getattr(req, "num_output_tokens", 0) or 0)
+    grow = max(0, min(reserve, int(getattr(req, "max_tokens", 0) or 0) - out))
+    tgt = min(int(req.num_tokens) + grow, int(max_len))
+    return max(0, -(-tgt // bs) - held_blocks)
+
+
+def host_gate(sched):
+    """host-pool guard (SPARSE_TIER_HOST_GUARD=1, default on): before vLLM's schedule(), hold back waiting requests
+    (in queue order, from the first that does not fit) whose context + growth reserve would not fit the host pool
+    next to what the running requests still need. Held requests wait in the queue (their idle context stays prefix-
+    cached / on the NVMe shelf); they are put back after schedule(). Nothing running: the head always goes (progress).
+    Returns the held list for host_gate_restore."""
+    if os.environ.get("SPARSE_TIER_HOST_GUARD", "1") != "1":
+        return []
+    conn = getattr(sched, "connector", None)
+    hc = getattr(conn, "hc", None)
+    if hc is None or not hasattr(hc, "avail") or not sched.waiting:
+        return []
+    bs, max_len = conn.bs, sched.max_model_len
+    reserve = int(os.environ.get("SPARSE_TIER_HOST_GUARD_RESERVE", "8192"))
+    avail = hc.avail()
+    busy = list(sched.running) + list(getattr(sched, "kv_holding_waiting", ()) or ())
+    for r in busy:
+        st = conn.sreq.get(r.request_id)
+        avail -= _guard_need(r, len(st["host"]) if st else 0, bs, max_len, reserve)
+    held, admitted = [], 0
+    dl = getattr(conn, "_dloads", None) or {}
+    for w in list(sched.waiting):
+        job = dl.get(w.request_id)
+        if job is not None and job.get("state") in ("loading", "done") and not job.get("released"):
+            continue  # guard fix 2: its restore already owns host blocks; holding it would let them time out
+        if held:
+            held.append(w)
+            continue
+        n = _guard_need(w, 0, bs, max_len, reserve)
+        if n <= avail or (not busy and admitted == 0):
+            avail -= n
+            admitted += 1
+        else:
+            held.append(w)
+    if held:
+        sched.waiting.remove_requests(held)
+        st = getattr(sched, "_host_gate_stats", None) or {"steps_held": 0, "max_held": 0}
+        st["steps_held"] += 1
+        st["max_held"] = max(st["max_held"], len(held))
+        sched._host_gate_stats = st
+        if st["steps_held"] <= 5 or st["steps_held"] % 500 == 0:
+            _tc._log("sched: host-pool guard holds %d waiting request(s) (pool avail %d blocks after running needs; "
+                     "held-steps %d)", len(held), avail, st["steps_held"])
+    return held
+
+
+def host_gate_restore(sched, held):
+    for r in held:  # held were the queue's tail, in order: append back (FCFS) / re-push (priority heap)
+        sched.waiting.add_request(r)
 
 
 class SparseSchedulerMixin:
@@ -44,10 +105,14 @@ class SparseSchedulerMixin:
                  else ("applied by the monkeypatch" if patched is not None else "off (no spilling tier / knob 0)"))
 
     def schedule(self, throttle_prefills: bool = False):
-        pol = self._sparse_prefill_yield
-        if pol is None:
-            return super().schedule(throttle_prefills)
-        return pol.step(self, _base_schedule, throttle_prefills)
+        held = host_gate(self)
+        try:
+            pol = self._sparse_prefill_yield
+            if pol is None:
+                return super().schedule(throttle_prefills)
+            return pol.step(self, _base_schedule, throttle_prefills)
+        finally:
+            host_gate_restore(self, held)
 
 
 def _base_schedule(sched, throttle_prefills):
