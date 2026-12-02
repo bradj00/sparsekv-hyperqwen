@@ -145,14 +145,43 @@ if NBK > 1:
     o1 = torch.zeros((1, HKV, BS, 520), dtype=torch.int8)
     m.fill_blocks(0, o1, torch.tensor([0], dtype=torch.int32), torch.tensor([hl[0]], dtype=torch.int32))
     ok["rewrite (pages reused) decode"] = bool(torch.equal(o1[0], want8[1]))
-# exhaustion
+# exhaustion without a reservation: never raises; the block-layer reads as zero rows (NULL block), not shelvable
 m3 = pk.PackedHostMirror(1, HB, HKV, BS, tab, device="cpu", pinned=False)
 m3.free[0] = m3.free[0][:3]
 try:
-    m3.write_blocks([kv], [0], gids[:1], hids[:1], hl[:1]); ok["pool exhaustion raises"] = False
+    m3.write_blocks([kv], [0], gids[:1], hids[:1], hl[:1]); raised = False
 except MemoryError:
-    ok["pool exhaustion raises"] = True
+    raised = True
+o1 = torch.zeros((1, HKV, BS, 520), dtype=torch.int8)
+m3.fill_blocks(0, o1, torch.tensor([0], dtype=torch.int32), torch.tensor([hl[0]], dtype=torch.int32))
+zero8 = dequant_rows4_ref(torch.zeros((1, HKV, BS, 272), dtype=torch.int8))
+ok["no pages + no reservation: no raise, NULL block == dequant(zero rows)"] = (not raised) and m3.stats["lost_block_layers"] == 1 \
+    and bool(torch.equal(o1, zero8))
+ok["lost block is not shelvable"] = m3.block_meta(hl[0]) is None
 ok["restore with a full pool falls back (no parts)"] = m3.restore_parts(1, meta, None) == []
+# pages run out BEFORE host blocks: HostCache (page-aware guard + alloc) on a mirror with ~2 blocks of pages, 5 blocks
+from sparsekv.tier_connector import HostCache
+m5 = pk.PackedHostMirror(1, 5, HKV, BS, tab, device="cpu", pinned=False)
+m5.free[0] = m5.free[0][-240:]                       # 240 pages: two block-layers of ~100 pages, MAXPG 117
+hc = HostCache(5); hc.pager = m5
+def wr(hb, src):
+    m5.write_blocks([kv], [0], torch.tensor([src], dtype=torch.int32), torch.tensor([hb], dtype=torch.int32), [hb])
+a0 = hc.alloc("h0"); wr(a0, 0); hc.release(a0)       # a0 cached in the LRU
+av = hc.avail()
+ok["guard: avail is page-bounded (< free + LRU blocks)"] = av < len(hc.free) + len(hc.lru)
+b0 = hc.alloc("h1"); wr(b0, 1)
+c0 = hc.alloc("h2")                                    # needs the LRU block's pages: evicts h0
+ok["alloc evicts an LRU block for pages"] = hc.lookup("h0") is None and hc.stats["evict"] >= 1
+wr(c0, 0)
+try:
+    hc.alloc("h3"); starved = False                    # b0, c0 referenced, no LRU: page pool exhausted
+except MemoryError:
+    starved = True
+ok["pages exhausted -> hc.alloc raises MemoryError (guard safety net), write never fails"] = starved and \
+    m5.stats["lost_block_layers"] == 0 and len(hc.free) >= 1
+o2 = torch.zeros((2, HKV, BS, 520), dtype=torch.int8)
+m5.fill_blocks(0, o2, torch.arange(2, dtype=torch.int32), torch.tensor([b0, c0], dtype=torch.int32))
+ok["blocks written under page pressure decode right"] = bool(torch.equal(o2[0], want8[1])) and bool(torch.equal(o2[1], want8[0]))
 ratio = m.stats["bytes_written"] / m.stats["raw_bytes"]
 print({k_: v for k_, v in ok.items()}, "ratio %.4f" % ratio)
 print("RESULT", "ALL OK" if all(ok.values()) else "FAIL")

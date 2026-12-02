@@ -774,7 +774,7 @@ class TierRuntime:
 
     def block_kv_meta(self, hb: int) -> dict | None:
         """Shelf header extras of block hb (packed tier: per-layer byte lengths), else None."""
-        return self.mirror.block_parts(hb)[1] if getattr(self, "pack", False) else None
+        return self.mirror.block_meta(hb) if getattr(self, "pack", False) else None
 
     def block_restore_parts(self, hb: int, header: dict) -> list[torch.Tensor]:
         """Packed tier: allocate block hb's pages from the shelf header and return the views to read into."""
@@ -1973,6 +1973,7 @@ class HostCache:
 
     def __init__(self, nblocks: int):
         self.n = nblocks
+        self.pager = None  # packed host tier page accounting (PackedHostMirror), set lazily
         self.free = list(range(nblocks - 1, -1, -1))
         self.h2b: dict = {}
         self.b2h: dict = {}
@@ -1983,28 +1984,66 @@ class HostCache:
     def lookup(self, h):
         return None if h is None else self.h2b.get(h)
 
+    def _pg(self):
+        """The packed mirror when the packed host tier is on (same process as the worker), else None."""
+        if self.pager is None and _RT is not None and getattr(_RT, "pack", False):
+            self.pager = _RT.mirror
+        return self.pager
+
     def avail(self) -> int:
-        """host-pool guard: blocks an alloc can still get (free + unreferenced cached)."""
-        return len(self.free) + len(self.lru)
+        """host-pool guard: blocks an alloc can still get (free + unreferenced cached); packed tier: also bounded by
+        the page pool at the calibrated mean block size, so the guard admits only what every layer has room for."""
+        n = len(self.free) + len(self.lru)
+        pg = self._pg()
+        return n if pg is None else min(n, pg.avail_blocks())
+
+    def _lru_pop(self, hb):
+        if self.lru.pop(hb, None) is not None and self._pg() is not None:
+            self.pager.lru_note(hb, -1)
+
+    def _lru_push(self, hb):
+        self.lru[hb] = True
+        if self._pg() is not None:
+            self.pager.lru_note(hb, +1)
+
+    def _evict_one(self):
+        """Drop the oldest unreferenced cached block (its content and, packed tier, its pages); None if none."""
+        if not self.lru:
+            return None
+        hb, _ = self.lru.popitem(last=False)
+        if self._pg() is not None:
+            self.pager.lru_note(hb, -1)
+        old = self.b2h.pop(hb, None)
+        if old is not None and self.h2b.get(old) == hb:
+            del self.h2b[old]
+        self.stats["evict"] += 1
+        return hb
 
     def acquire(self, hb: int) -> None:
         if self.ref[hb] == 0:
-            self.lru.pop(hb, None)
+            self._lru_pop(hb)
         self.ref[hb] += 1
         self.stats["hit"] += 1
 
     def alloc(self, h) -> int:
         if self.free:
             hb = self.free.pop()
-        elif self.lru:
-            hb, _ = self.lru.popitem(last=False)
-            old = self.b2h.pop(hb, None)
-            if old is not None and self.h2b.get(old) == hb:
-                del self.h2b[old]
-            self.stats["evict"] += 1
         else:
-            raise MemoryError("tier: host KV pool exhausted (all host blocks referenced); "
-                              "raise SPARSE_TIER_HOST_TOKENS")
+            hb = self._evict_one()
+            if hb is None:
+                raise MemoryError("tier: host KV pool exhausted (all host blocks referenced); "
+                                  "raise SPARSE_TIER_HOST_TOKENS")
+        pg = self._pg()
+        if pg is not None:  # packed tier: the block's old pages die now; reserve the worst case for its write
+            pg.release_block(hb)
+            while not pg.reserve(hb):
+                v = self._evict_one()  # free pages by evicting cached blocks (their pages are released)
+                if v is None:
+                    self.free.append(hb)
+                    self.stats["page_starved"] = self.stats.get("page_starved", 0) + 1
+                    raise MemoryError("tier: packed host tier page pool exhausted (all page holders referenced)")
+                pg.release_block(v)
+                self.free.append(v)
         self.ref[hb] = 1
         if h is not None and h not in self.h2b:
             self.h2b[h] = hb
@@ -2016,9 +2055,11 @@ class HostCache:
         self.ref[hb] -= 1
         if self.ref[hb] == 0:
             if hb in self.b2h:
-                self.lru[hb] = True
+                self._lru_push(hb)
             else:
                 self.free.append(hb)
+                if self._pg() is not None:  # nothing can hit an unhashed block again: its pages go back now
+                    self.pager.release_block(hb)
 
     def publish(self, hb: int, h) -> bool:
         """S6: make an unhashed block (filled from disk) a prefix-cache entry under h. False if h is already cached
@@ -2032,7 +2073,7 @@ class HostCache:
     def pin(self, hb: int) -> None:
         """s9: hold a cached block out of LRU eviction (an extra reference that no request owns)."""
         if self.ref[hb] == 0:
-            self.lru.pop(hb, None)
+            self._lru_pop(hb)
         self.ref[hb] += 1
 
 
@@ -3287,8 +3328,11 @@ class HostTierConnector(KVConnectorBase_V1, SupportsHMA):
             n = 0
             for k, parent, b, hb in items:
                 if getattr(_RT, "pack", False):  # packed tier: variable-length parts, lengths in the header
+                    meta = _RT.block_kv_meta(hb)
+                    if meta is None:  # a block-layer found no pages (zero rows): never shelve it; the chain ends
+                        break
                     n += self.disk.write("kv", k, _RT.block_kv_parts(hb) + _RT.read_sketch_rows(hb), parent, b,
-                                         meta=_RT.block_kv_meta(hb))
+                                         meta=meta)
                     continue
                 n += self.disk.write("kv", k, _RT.block_kv_parts(hb) + _RT.read_sketch_rows(hb), parent, b)
             for k, sl in gdn:

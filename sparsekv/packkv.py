@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import warnings
 
 import numpy as np
 import torch
@@ -604,8 +605,19 @@ class PackedHostMirror:
         self._pending: dict = {}            # shelf restores in flight: hb -> (CPU buffers, page lists)
         self.pages = [[None] * self.HB for _ in range(self.L)]
         self.nbytes_bl = np.zeros((self.L, self.HB), np.int64)
-        self.free = [list(range(self.NP[l] - 1, -1, -1)) for l in range(self.L)]
+        # the last 2*MAXPG pages of every layer: a NULL block (valid encoding of all-zero rows; a block-layer that could
+        # not get pages points here) and a TRASH block (encode target of such a block-layer, never read)
+        self.null_pg = [list(range(self.NP[l] - 2 * self.MAXPG, self.NP[l] - self.MAXPG)) for l in range(self.L)]
+        self.trash_pg = [list(range(self.NP[l] - self.MAXPG, self.NP[l])) for l in range(self.L)]
+        self.free = [list(range(self.NP[l] - 2 * self.MAXPG - 1, -1, -1)) for l in range(self.L)]
         self.lock = threading.Lock()
+        # page reservations (scheduler side, HostCache.alloc): a host block about to be written or restored holds
+        # MAXPG pages per layer (the exact upper bound of a block-layer), so its write can never run out of pages
+        self.resv: dict = {}                # hb -> set of layers still reserved
+        self.resv_pg = [0] * self.L         # pages reserved per layer
+        self.lru_pg = [0] * self.L          # pages held by unreferenced (LRU, evictable) host blocks, per layer
+        self._lru_cnt: dict = {}            # hb -> pages per layer counted when it entered the LRU
+        self.lost = np.zeros((self.L, self.HB), bool)
         # pages of overwritten block-layers wait until every GPU kernel enqueued before the overwrite is done (a
         # decode of the old content may still be in flight when a shelf reader thread would reuse the page)
         self.quarantine: list = []          # [(event or None, layer, pages)]
@@ -624,7 +636,9 @@ class PackedHostMirror:
         self._ar = torch.arange(CH, dtype=torch.int32, device=d)
         self.enc_scr = torch.empty(P_ENC * 64 * 512, dtype=torch.uint8, device=d)
         self.dec_scr = torch.empty(P_DEC * 64 * SPAN, dtype=torch.uint8, device=d)
-        self.stats = {"blocks_written": 0, "bytes_written": 0, "raw_bytes": 0, "restored": 0}
+        self.stats = {"blocks_written": 0, "bytes_written": 0, "raw_bytes": 0, "restored": 0, "lost_block_layers": 0,
+                      "resv_fail": 0}
+        self._write_null()
 
     @property
     def nbytes(self) -> int:
@@ -634,7 +648,7 @@ class PackedHostMirror:
         q = [0] * self.L
         for _, l, pg in self.quarantine:
             q[l] += len(pg)
-        return min((len(self.free[l]) + q[l]) / self.NP[l] for l in range(self.L))
+        return min((len(self.free[l]) + q[l] - self.resv_pg[l]) / self.NP[l] for l in range(self.L))
 
     # -------- allocator (CPU)
     def _reclaim(self, wait: bool = False) -> None:
@@ -649,25 +663,137 @@ class PackedHostMirror:
                 keep.append((ev, l, pg))
         self.quarantine = keep
 
-    def _assign(self, l: int, hb: int, nbytes: int, ev=None) -> list[int]:
+    def _write_null(self) -> None:
+        """NULL block: every record an escape record of all-zero symbols (q = 0) with zero scales -> decodes to all-zero
+        rows (scale 1.0). Header + records written straight into the NULL pages of every layer (CPU)."""
+        NSEG, BS = 2 * self.hkv, self.bs
+        hdr = np.zeros(self.HDR, np.uint8)
+        segb = (self.HDR + np.arange(NSEG) * BS * ESCREC).astype(np.int32)
+        hdr[:4 * NSEG] = segb.view(np.uint8)
+        offs = (np.arange(BS + 1) * (ESCREC // 2)).astype(np.uint16)
+        for seg in range(NSEG):
+            o = 4 * NSEG + 2 * seg * (BS + 1)
+            hdr[o:o + 2 * (BS + 1)] = offs.view(np.uint8)
+        for l in range(self.L):
+            body = np.zeros((NSEG, BS, ESCREC), np.uint8)
+            for seg in range(NSEG):
+                c = int(self.t.rev[l, seg % 2, ESC, 7])      # 4-bit flat code of symbol 7 (q = 0), LSB first
+                byte = c | (c << 4)
+                body[seg, :, 8:8 + 64] = byte
+                body[seg, :, ESCREC - 64:ESCREC] = byte
+            blob = np.concatenate([hdr, body.reshape(-1)])
+            for k, p in enumerate(self.null_pg[l]):
+                part = blob[k * self.P:(k + 1) * self.P]
+                if len(part):
+                    self.host[l][p * self.P:p * self.P + len(part)].copy_(torch.from_numpy(part.copy()))
+        self.null_bytes = int(len(blob))
+
+    def _avail(self, l: int, hb: int) -> int:
+        """Pages block hb may take on layer l: free pages minus the other blocks' reservations."""
+        own = self.MAXPG if (hb in self.resv and l in self.resv[hb]) else 0
+        return len(self.free[l]) - (self.resv_pg[l] - own)
+
+    def _unreserve(self, l: int, hb: int) -> None:
+        r = self.resv.get(hb)
+        if r is not None and l in r:
+            r.discard(l)
+            self.resv_pg[l] -= self.MAXPG
+            if not r:
+                del self.resv[hb]
+
+    def _assign(self, l: int, hb: int, nbytes: int, ev=None):
         """Give block hb of layer l exactly the pages for nbytes (caller holds the lock). Its old pages go to the
-        quarantine until event ev (recorded on the compute stream before this call's writes) has passed."""
-        old = self.pages[l][hb]
-        if old is not None:
-            self.quarantine.append((ev, l, old))
-            self.pages[l][hb] = None
+        quarantine until event ev (recorded on the compute stream before this call's writes) has passed. None if
+        the pool cannot serve it (only possible for a block without a reservation): the caller treats it as lost."""
+        self._release_layer(l, hb, ev)
         need = -(-int(nbytes) // self.P)
-        if need > len(self.free[l]):
+        if need > self._avail(l, hb):
             self._reclaim()
-        if need > len(self.free[l]):
+        if need > self._avail(l, hb):
             self._reclaim(wait=True)
-        if need > len(self.free[l]):
-            raise MemoryError(f"packkv: layer {l} page pool exhausted ({need} pages needed, {len(self.free[l])} free "
-                              f"of {self.NP[l]}): raise SPARSE_TIER_HOST_PACK_MARGIN or lower SPARSE_TIER_HOST_GB")
+        if need > self._avail(l, hb):
+            self._unreserve(l, hb)
+            return None
         pg = [self.free[l].pop() for _ in range(need)]
+        self._unreserve(l, hb)
         self.pages[l][hb] = pg
         self.nbytes_bl[l, hb] = nbytes
+        self.lost[l, hb] = False
         return pg
+
+    def _release_layer(self, l: int, hb: int, ev=None) -> None:
+        old = self.pages[l][hb]
+        if old is not None and not self.lost[l, hb]:
+            self.quarantine.append((ev, l, old))
+        self.pages[l][hb] = None
+        self.nbytes_bl[l, hb] = 0
+        self.lost[l, hb] = False
+
+    def _event(self):
+        if self.cstream is None:
+            return None
+        ev = torch.cuda.Event()
+        ev.record(self.cstream)
+        return ev
+
+    # -------- scheduler-side page accounting (HostCache hooks; the scheduler runs in the worker's process)
+    def release_block(self, hb: int) -> None:
+        """Host block hb's content is dead (reallocated or freed): its pages go to the quarantine, its reservation
+        is dropped."""
+        ev = self._event()
+        with self.lock:
+            for l in range(self.L):
+                self._release_layer(l, hb, ev)
+                self._unreserve(l, hb)
+
+    def reserve(self, hb: int) -> bool:
+        """Reserve MAXPG pages on every layer for host block hb (about to be written or restored). False if some
+        layer cannot (the caller evicts an LRU block and retries, or gives up = host pool exhausted)."""
+        with self.lock:
+            if hb in self.resv and len(self.resv[hb]) == self.L:
+                return True
+            for attempt in range(2):
+                if all(len(self.free[l]) - self.resv_pg[l] >= self.MAXPG for l in range(self.L)):
+                    break
+                self._reclaim(wait=attempt == 1)
+            else:
+                self.stats["resv_fail"] += 1
+                return False
+            r = self.resv.setdefault(hb, set())
+            for l in range(self.L):
+                if l not in r:
+                    r.add(l)
+                    self.resv_pg[l] += self.MAXPG
+            return True
+
+    def lru_note(self, hb: int, d: int) -> None:
+        """HostCache: block hb entered (d = +1) or left (d = -1) the LRU of unreferenced cached blocks."""
+        with self.lock:
+            if d > 0:
+                cnt = [len(self.pages[l][hb]) if self.pages[l][hb] is not None and not self.lost[l, hb] else 0
+                       for l in range(self.L)]
+                old = self._lru_cnt.pop(hb, None)
+                if old is not None:
+                    for l in range(self.L):
+                        self.lru_pg[l] -= old[l]
+                self._lru_cnt[hb] = cnt
+            else:
+                cnt = self._lru_cnt.pop(hb, None)
+                if cnt is None:
+                    return
+            for l in range(self.L):
+                self.lru_pg[l] += d * cnt[l]
+
+    def avail_blocks(self) -> int:
+        """Host blocks the page pool can still take at the calibrated mean size (free + quarantined + evictable LRU
+        pages, minus reservations) -- the page side of the host-pool guard."""
+        with self.lock:
+            q = [0] * self.L
+            for _, l, pg in self.quarantine:
+                q[l] += len(pg)
+            per = layer_block_bytes(self.t)
+            return int(min((len(self.free[l]) + q[l] + self.lru_pg[l] - self.resv_pg[l]) * self.P // int(per[l])
+                           for l in range(self.L)))
 
     def _upload_pt(self, rows, stream=None) -> None:
         """rows: [(l, hb, pages)] -> pt on the device (one H2D + one scatter)."""
@@ -719,12 +845,16 @@ class PackedHostMirror:
                 ev.record(self.cstream)
             else:
                 ev = None
-            rows = []
+            rows, lost = [], []
             with self.lock:
                 self._reclaim()
                 for k, l in enumerate(layers):
                     for i in range(m):
-                        rows.append((l, int(hbl[i]), self._assign(l, int(hbl[i]), int(tot[k, i]), ev)))
+                        pg = self._assign(l, int(hbl[i]), int(tot[k, i]), ev)
+                        if pg is None:  # no pages (unreserved write): encode into TRASH, then point at NULL
+                            pg = self.trash_pg[l]
+                            lost.append((l, int(hbl[i])))
+                        rows.append((l, int(hbl[i]), pg))
             self._upload_pt(rows)
             ar = self._ar[:m]
             src4 = self._src4
@@ -740,6 +870,16 @@ class PackedHostMirror:
                 _pk_enc_kernel[(P,)](src4, src4.stride(0), src4.stride(1), src4.stride(2), m, hb, self.cls[l],
                                      self.lens[l], self.rev[l], sz, self._roff, self.pt[l], self.dev[l], self.enc_scr,
                                      HKV=HKV, BS=BS, R=R, PAGE=self.P, MAXPG=self.MAXPG, NP=P, num_warps=4)
+            if lost:
+                with self.lock:
+                    for l, h in lost:
+                        self.pages[l][h] = self.null_pg[l]
+                        self.nbytes_bl[l, h] = self.null_bytes
+                        self.lost[l, h] = True
+                self._upload_pt([(l, h, self.null_pg[l]) for l, h in lost])  # after the encode (same stream)
+                self.stats["lost_block_layers"] += len(lost)
+                warnings.warn(f"packkv: {len(lost)} block-layers found no pages and read as zero rows "
+                              f"(host blocks {sorted({h for _, h in lost})[:8]}); the page reservation should prevent this")
             self.stats["blocks_written"] += m
             self.stats["bytes_written"] += int(tot.sum())
             self.stats["raw_bytes"] += nl * m * NSEG * BS * HALF
@@ -794,6 +934,13 @@ class PackedHostMirror:
             HKV=HKV, BS=BS, W=W, JB=jb, LC=self.LC, PAGE=self.P, MAXPG=self.MAXPG, GLOBAL=glob, NP=P, num_warps=4)
 
     # -------- shelf
+    def block_meta(self, hb: int) -> dict | None:
+        """Shelf header extras of block hb (per-layer byte lengths); None if a layer is lost (not shelvable)."""
+        with self.lock:
+            if self.lost[:, hb].any() or any(self.pages[l][hb] is None for l in range(self.L)):
+                return None
+            return {"pack_bytes": [int(self.nbytes_bl[l, hb]) for l in range(self.L)], "pack_page": self.P}
+
     def block_parts(self, hb: int) -> tuple[list[torch.Tensor], dict]:
         """One contiguous CPU tensor per layer (block hb's pages gathered, cut to the layer's length: a CPU copy, so
         the shelf file keeps one part per layer like the unpacked tier) + the per-layer byte lengths for the file
@@ -830,10 +977,12 @@ class PackedHostMirror:
         with self.lock:
             self._reclaim()
             for l, nb in enumerate(meta["pack_bytes"]):
-                try:
-                    pg = self._assign(l, hb, int(nb), ev)
-                except MemoryError:
-                    return []  # pool full: the reader falls back to recompute
+                pg = self._assign(l, hb, int(nb), ev)
+                if pg is None:  # no pages: give back what this restore took, the reader falls back to recompute
+                    for l2 in range(self.L):
+                        self._release_layer(l2, hb, ev)
+                        self._unreserve(l2, hb)
+                    return []
                 rows.append((l, hb, pg))
             bufs = [torch.empty(int(nb), dtype=torch.uint8) for nb in meta["pack_bytes"]]
             self._pending[hb] = (bufs, [r[2] for r in rows])

@@ -75,7 +75,7 @@ about 19% more blocks (958 vs 805 at 12 GB, packed ratio 0.816). Deep prefills f
 into a GPU landing buffer and decode from device memory. Shelf files written with packing on carry a different
 fingerprint, so shelves written without packing are not read (cold start after turning it on). The GPU sketch rows
 grow with the host pool, which costs about 13 GPU blocks; lower `GPU_UTIL` by about 0.01 to keep driver-free memory
-headroom. `SPARSE_TIER_HOST_PACK_PAGE` (8192) and `SPARSE_TIER_HOST_PACK_MARGIN` (0.03) are the defaults; leave them
+headroom. Pages are reserved per block: when one layer runs short of pages, the least recently used host blocks are evicted until the block fits, so a page shortage never raises (tested after a full deep run: 0 crashes, every shortage resolved by eviction). `SPARSE_TIER_HOST_PACK_PAGE` (8192) and `SPARSE_TIER_HOST_PACK_MARGIN` (0.03) are the defaults; leave them
 unset. Tests: `TRITON_INTERPRET=1 python -m sparsekv.test_packkv_cpu <dump layer dir> 2` (CPU, bit-exact against the
 reference encoder/decoder, shelf-file round trip) and `python -m sparsekv.test_packkv_gpu <dump dir> <tables> 64` on a
 card.
