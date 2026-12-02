@@ -159,7 +159,24 @@ def suffix_cfg() -> dict:
             # exact_rows = 0: every suffix row exact (same math as SUFFIX_SPARSE=0); N > 0: only the last N rows
             # (the question) exact, the document tail before them stays S4-sparse.
             "exact": e("SPARSE_TIER_SUFFIX_EXACT", "0") == "1",
-            "exact_rows": int(e("SPARSE_TIER_SUFFIX_EXACT_ROWS", "0"))}
+            "exact_rows": int(e("SPARSE_TIER_SUFFIX_EXACT_ROWS", "0")),
+            # deep-prefix selected prefill (default off). min_prefix > 0: a prefill chunk
+            # whose cached prefix (L - ql) is >= min_prefix takes the sparse path whatever its length (every chunk of
+            # a long returning turn), as long as the request's uncached part is <= umax; chunks at shallower depth
+            # stay dense (exact). win: the dense recent window of the sparse prefill rows (>= every segment length).
+            "min_prefix": int(e("SPARSE_TIER_SUFFIX_MIN_PREFIX", "0")),
+            "umax": int(e("SPARSE_TIER_SUFFIX_UMAX", "262144")),
+            "win": int(e("SPARSE_TIER_SUFFIX_WIN", "0")),
+            "qsub": int(e("SPARSE_TIER_SUFFIX_QSUB", "1"))}
+
+
+def suffix_follow_up(L: int, ql: int, C: int, uncached: int, sfx: dict) -> bool:
+    """Does a prefill chunk of ql rows ending at position L take the suffix (sparse/exact) path?
+    sparsepf (SPARSE_TIER_SUFFIX_MIN_PREFIX > 0): any chunk whose cached prefix L - ql is >= min_prefix (and > C), while
+    the request's uncached part is <= umax. Otherwise (S4): short follow-ups only (ql and uncached <= max)."""
+    if sfx.get("min_prefix", 0) > 0:  # sparsepf: depth-gated, any chunk length
+        return L - ql >= sfx["min_prefix"] and L - ql > C and uncached <= sfx.get("umax", 262144)
+    return ql <= sfx["max"] and L - ql > C and uncached <= sfx["max"]
 
 
 def suffix_segments(ql: int, cfg: dict | None = None) -> list[int]:
@@ -353,6 +370,7 @@ class TierRuntime:
         self.suffix_sparse = self.spill and self.sfx["sparse"]
         self.suffix_max = self.sfx["max"]
         self._sfx_file, self._sfx_mtime = os.environ.get("SPARSE_TIER_SUFFIX_CFG"), None
+        self._qsub_key, self._qsub_val = None, None
         self._pp_key = None
         self._pp = None
         self._sub_plans: dict = {}
@@ -396,6 +414,7 @@ class TierRuntime:
             ptoks = getattr(nr, "prompt_token_ids", None)
             if ptoks is not None:
                 self.reqs[nr.req_id]["uncached"] = len(ptoks) - int(nr.num_computed_tokens)
+                self.reqs[nr.req_id]["plen"] = len(ptoks)
         cr = so.scheduled_cached_reqs
         # G-13: sk-port's hisparse-oct-fixes removes SchedulerOutput.block_table_updates; the real-spill design does
         # not need it (freed ranges come via the connector meta), so treat a missing field as "no updates".
@@ -961,7 +980,7 @@ class TierRuntime:
                 return None
             fu = st.get("freed", 0)
             spl = [b for b in sorted(st["host"]) if b < nblk and (blocks[b] == 0 or self.sink_blocks <= b < fu)]
-            follow_up = (ql <= sfx["max"] and L - ql > self.C and st.get("uncached", 1 << 30) <= sfx["max"])
+            follow_up = suffix_follow_up(L, ql, self.C, st.get("uncached", 1 << 30), sfx)
             nx = 0
             if not spl:
                 mode = "plain"
@@ -973,8 +992,24 @@ class TierRuntime:
                 mode = "sparse"
             else:
                 mode = "dense"
-            if mode == "sparse":
+            if mode == "sparse" and sfx.get("min_prefix", 0) > 0 and L < int(st.get("plen", 0)):
+                segs = suffix_segments(ql, dict(sfx, seg_last=0))  # sparsepf: question segments only in the last chunk
+            elif mode == "sparse":
                 segs = suffix_segments(ql, sfx)
+            else:
+                segs = None
+            if mode == "sparse" and sfx.get("min_prefix", 0) > 0 and self.pf_kv is not None:
+                # sparsepf: the per-segment staging must fit the reserved pf_kv (a big KSEL x many question segments
+                # grew it outside the reserve and OOMed); coarsen question segments, else stay dense for this chunk
+                nbs_ = -(-(self.sink + self._sfx_win() + sfx["ksel"]) // self.BS)
+                cap = self.pf_kv.shape[0] // nbs_
+                if len(segs) > cap:
+                    segs = suffix_segments(ql, dict(sfx, seg_last=0))
+                if len(segs) > cap:
+                    mode, segs = "dense", None
+                    self.stats["sparsepf_cap_dense"] = self.stats.get("sparsepf_cap_dense", 0) + 1
+            if segs is not None:
+                pass
             elif mode == "exact" and nx < ql:
                 segs = suffix_segments(ql - nx, sfx) + [nx]  # S4-sparse document tail, then one exact segment
             else:
@@ -1031,7 +1066,7 @@ class TierRuntime:
                 p["x_runs"] = _runs(xs)
                 p["x_small"] = len(small)
                 small += [0, p["nx"] if p["mode"] == "exact" else p["ql"]] + xh + xs + xg + xgs + list(range(len(xh)))
-        nbs_s = -(-(self.C - self.ksel + sfx["ksel"]) // self.BS)
+        nbs_s = -(-(self.sink + self._sfx_win() + sfx["ksel"]) // self.BS)
         need = max(nxt, max((len(p["segs"]) * nbs_s for p in plan if p["mode"] == "sparse"), default=0),
                    max((max(1 + p["nblk"], (len(p["segs"]) - 1) * nbs_s if p["mode"] == "exact" else 0)
                         for p in plan if p["serial"]), default=0))
@@ -1082,6 +1117,10 @@ class TierRuntime:
                  [(p["rid"][-8:], p["mode"], p["ql"], p["L"], len(p["spl"])) for p in plan])
         self._pp = plan
         return plan
+
+    def _sfx_win(self) -> int:
+        w = int(self.sfx.get("win", 0) or 0)
+        return w if w > 0 else self.win
 
     def _sub_plan(self, impl, ql: int, nreq: int = 1, maxq: int | None = None):
         maxq = ql if maxq is None else maxq
@@ -1222,9 +1261,24 @@ class TierRuntime:
         hbt = self._host_bt(bt, slots)
         sk_bt = torch.where(spm, hbt + self.NB, bt).contiguous()
         ks = int(self.sfx["ksel"])
-        Cs = ks + self.sink + self.win
-        idx, nv = triton_ops.select_suffix(q, p["segs"], p["seg_ends"], p["L_d"], sk_bt, sp.sk_q8, sp.sk_scale,
-                                           sp.basis_l, ks, self.sink, self.win, scale, h2d=self.h2d)
+        win = self._sfx_win()
+        Cs = ks + self.sink + win
+        qs_, segs_ = q, p["segs"]
+        qsub = int(self.sfx.get("qsub", 1) or 1)
+        if qsub > 1 and self.sfx.get("min_prefix", 0) > 0:
+            # sparsepf: score the selection from every qsub-th row of each segment plus its last 32 rows (CPU study:
+            # same output error as all rows, 1/qsub of the select cost); the segment's attention still uses all rows
+            key = (tuple(segs_), qsub)
+            if self._qsub_key != key:
+                rows, ns_, o = [], [], 0
+                for n in segs_:
+                    r = sorted(set(range(0, n, qsub)) | set(range(max(0, n - 32), n)))
+                    rows += [o + i for i in r]; ns_.append(len(r)); o += n
+                self._qsub_key, self._qsub_val = key, (self.h2d(rows, torch.int64), ns_)
+            ridx, segs_ = self._qsub_val
+            qs_ = q.index_select(0, ridx)
+        idx, nv = triton_ops.select_suffix(qs_, segs_, p["seg_ends"], p["L_d"], sk_bt, sp.sk_q8, sp.sk_scale,
+                                           sp.basis_l, ks, self.sink, win, scale, h2d=self.h2d)
         gbt = torch.where(spm, torch.full_like(bt, -1), bt).contiguous()
         nbs = -(-Cs // self.BS)
         if self.sf_scratch is None or self.sf_scratch.code.shape[0] < ns or self.sf_scratch.code.shape[1] != Cs:

@@ -19,6 +19,8 @@ Details, knobs and numbers: [`v13-shelf-guard.md`](v13-shelf-guard.md).
   `host KV pool exhausted` (the engine died), and admitted prefix hits are pinned so a same-step disk restore cannot
   evict them. With more slots than the host pool holds at full depth, deep agents gain nothing: size
   `SPARSE_TIER_HOST_GB` to slots x typical context.
+- **Deep-prefix selected prefill** (opt-in, `SPARSE_TIER_SUFFIX_MIN_PREFIX`): returning turns past 100K attend only
+  to sketch-selected prefix blocks; 4K/16K new tokens at 235K: 1.95x / 2.07x faster, decision gate same class.
 
 ## v1.2 (2026-11-11): more agents per card, a larger draft vocabulary, reproducible builds
 

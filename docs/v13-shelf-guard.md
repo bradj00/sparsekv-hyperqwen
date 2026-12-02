@@ -50,3 +50,19 @@ for v1.2 on the same card (paired difference within +-4 points), tool-call valid
 
 Guidance: more slots than the host pool can hold at full depth gain nothing for deep agents (the guard serializes
 them); size `SPARSE_TIER_HOST_GB` to slots x typical context, and use 8 slots for agents that stay below ~100K.
+
+## Deep-prefix selected prefill (off by default)
+For a returning turn whose cached prefix is at least `SPARSE_TIER_SUFFIX_MIN_PREFIX` tokens deep, every prefill chunk
+attends only to the top-K prefix blocks picked by the sketches (plus sinks and a dense recent window) instead of the
+whole context. Knobs (shipped set): `SPARSE_TIER_SUFFIX_SPARSE=1 SPARSE_TIER_SUFFIX_MIN_PREFIX=100000
+SPARSE_TIER_SUFFIX_UMAX=65536 SPARSE_TIER_SUFFIX_KSEL=32768 SPARSE_TIER_SUFFIX_SEG=1024 SPARSE_TIER_SUFFIX_SEG_LAST=128
+SPARSE_TIER_SUFFIX_SEG_Q=64 SPARSE_TIER_SUFFIX_WIN=1024 SPARSE_TIER_SUFFIX_QSUB=8`; it applies up to the 262,144-token
+context limit. With `SPARSE_TIER_SUFFIX_MIN_PREFIX=0` (default) the v1.2 short-follow-up rule is unchanged.
+CPU test: `sparsekv/test_sparsepf_cpu.py`.
+
+| measurement (4-bit host tier, shelf + guard build) | dense | selected prefill |
+|---|---|---|
+| returning turn, 4K new tokens at 235K context | 10.5 s | 5.4 s (1.95x) |
+| returning turn, 16K new tokens at 235K context | 37.1 s | 17.9 s (2.07x) |
+| 200K-deep decision set, chained turns (8 items) | 7/8 actions | 8/8 actions, recall 100% |
+| 220-decision gate | 89.1% | 87.3% (paired -1.8 [-5.9, +2.3]), 0 errors |
