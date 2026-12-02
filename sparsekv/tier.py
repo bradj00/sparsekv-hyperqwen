@@ -566,7 +566,8 @@ class TierScratch:
 
 def gather_rows_tiered(kv, gpu_bt, host_dev, host_bt, idx, n_valid, staging_kv, staging_bt, hot: HotBuffer, layer: int,
                        req_slot, scratch: TierScratch, tpp: int = 4, block: int = 0, block2: int = 1024,
-                       null_block: int = -1, stats: torch.Tensor | None = None, cache_rows: bool = True):
+                       null_block: int = -1, stats: torch.Tensor | None = None, cache_rows: bool = True,
+                       packed=None):
     """Tiered version of the contract's gather_rows for one sparse layer (graph-capturable).
 
     kv         [NB, Hkv, BS, W] int8 GPU cache of this layer
@@ -605,8 +606,13 @@ def gather_rows_tiered(kv, gpu_bt, host_dev, host_bt, idx, n_valid, staging_kv, 
         BS=BS, BLOCK=block, BLOCK2=block2, num_warps=8,
     )
     W4 = W // 4
-    host4 = host_dev.shape[-1] == W4H
-    if host4:
+    host4 = packed is not None or host_dev.shape[-1] == W4H
+    if packed is not None:
+        pm, pl = packed
+        pm.fill_misses(pl, n_valid, scratch, hl.kv, staging_kv, staging_bt, C, nreq, req_slot=req_slot,
+                       hot_rows=hot.H, kv_slots=hot.kv_slots, glob=False)
+        host_dev = staging_kv
+    elif host4:
         hk = hl.kv
         _tier_fill4_kernel[(nreq, triton.cdiv(C, tpp))](
             n_valid, req_slot, scratch.code, scratch.src, scratch.rank, scratch.victim,
@@ -829,7 +835,7 @@ if triton is not None:
 def gather_rows_tiered_global(kv, gpu_bt, host_dev, host_bt, idx, n_valid, staging_kv, staging_bt, hot: HotBuffer,
                               layer: int, req_slot, scratch: TierScratch, cached_slots: int = 1, tpp: int = 4,
                               block: int = 0, block2: int = 1024, null_block: int = -1,
-                              stats: torch.Tensor | None = None):
+                              stats: torch.Tensor | None = None, packed=None):
     """gather_rows_tiered for the S14 GLOBAL hot pool (graph-capturable: three or four Triton launches with shapes
     depending only on (nreq, C); no host sync).
 
@@ -862,8 +868,12 @@ def gather_rows_tiered_global(kv, gpu_bt, host_dev, host_bt, idx, n_valid, stagi
         NRP=triton.next_power_of_2(max(nreq, 2)), BLOCK2=block2, num_warps=8,
     )
     W4 = W // 4
-    host4 = host_dev.shape[-1] == W4H
-    if host4:
+    host4 = packed is not None or host_dev.shape[-1] == W4H
+    if packed is not None:  # misses decoded from the packed host tier (sparsekv.packkv)
+        pm, pl = packed
+        pm.fill_misses(pl, n_valid, scratch, hl.kv, staging_kv, staging_bt, C, nreq, glob=True)
+        host_dev = staging_kv  # never read by the copy kernel with HOST4
+    elif host4:
         _tier_fill4_g_kernel[(nreq, triton.cdiv(C, tpp))](
             n_valid, scratch.code, scratch.src, scratch.rank, scratch.victim, scratch.base, scratch.nvict,
             host_dev, host_dev.stride(0), host_dev.stride(1), host_dev.stride(2), hl.kv, staging_kv,

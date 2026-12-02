@@ -36,6 +36,7 @@ import numpy as np
 import torch
 
 from sparsekv import disk_tier
+from sparsekv import packkv
 from sparsekv.tier import (HostKVMirror, HotBuffer, TierScratch, alloc_pinned, copy_blocks, copy_blocks_from_host4,
                            gather_rows_tiered, gather_rows_tiered_global, host_row_width, quant_blocks_to_host4)
 
@@ -83,8 +84,8 @@ def tier_dims(vllm_config, bs: int, C: int, spill: bool) -> dict:
     if spill:
         # same rule as host_pool_blocks (SPARSE_TIER_HOST_GB / _HOST_TOKENS / default capped at _HOST_GB_CAP)
         mc, pc = vllm_config.model_config, vllm_config.parallel_config
-        block_bytes = (int(mc.get_num_kv_heads(pc)) * bs * host_row_width(2 * (int(mc.get_head_size()) + 4))
-                       * len(sparse_layer_ids()))
+        block_bytes = host_block_bytes(int(mc.get_num_kv_heads(pc)), bs, 2 * (int(mc.get_head_size()) + 4),
+                                       len(sparse_layer_ids()))
         HB = host_pool_blocks(max_len, max_reqs, bs, block_bytes, check_ram=False)
     d = {"max_reqs": max_reqs, "max_len": max_len, "maxblk": maxblk, "H": H, "HB": HB}
     if hot_global_enabled():
@@ -113,9 +114,19 @@ def gpu_extra_bytes(vllm_config, nlayers: int, hkv: int, w: int, r: int, bs: int
         out["tier_prefill_staging"] = (d["maxblk"] + 1) * hkv * bs * w
         # S4: suffix staging lives in the prefill staging cache (sparse suffixes run before dense chunks per layer)
         out["tier_prefill_staging"] = max(d["maxblk"] + 1, suffix_staging_blocks(C, bs)) * hkv * bs * w
-        if s5_landing_enabled():
+        if s5_landing_enabled() and packkv.enabled():  # packed S5 landing: MAXPG pages per block slot
+            out["tier_s5_landing"] = (d["maxblk"] + 1) * (-(-packkv.ovf_bytes(hkv, bs) // packkv.page_bytes())) \
+                * packkv.page_bytes()
+        elif s5_landing_enabled():
             # S5: int4 landing buffer for the copy-engine prefetch of the next sparse layer's host blocks
             out["tier_s5_landing"] = (d["maxblk"] + 1) * hkv * bs * 272
+        if packkv.enabled():  # decode/encode scratch, int4 encode staging, sizes, page table, tables
+            maxpg = -(-packkv.ovf_bytes(hkv, bs) // packkv.page_bytes())
+            CH = packkv.WRITE_CHUNK  # all preallocated at init (PackedHostMirror) + 32 MB for tables/pt upload/slack
+            out["tier_pack"] = (packkv.P_DEC * 64 * packkv.SPAN + packkv.P_ENC * 64 * 512
+                                + CH * hkv * bs * 272 + CH * 2 * hkv * bs * 8 + nlayers * CH * (2 * hkv * bs * 4 + 4)
+                                + nlayers * d["HB"] * maxpg * 4 + (32 << 20)
+                                + (int(os.environ.get("SPARSE_TIER_HOST_PACK_GPU_SLACK_MB", "0")) << 20))
     return out
 
 
@@ -203,6 +214,16 @@ def suffix_staging_blocks(C: int, bs: int, cfg: dict | None = None) -> int:
     return len(suffix_segments(c["max"], c)) * -(-(C - ksel + c["ksel"]) // bs)
 
 
+def host_block_bytes(hkv: int, bs: int, w: int, nlayers: int) -> int:
+    """Host bytes per pool block over all sparse layers (packed slots + overflow share with
+    SPARSE_TIER_HOST_PACK=1, else the plain mirror rows)."""
+    if packkv.enabled():
+        if host_row_width(w) == w:
+            raise ValueError("SPARSE_TIER_HOST_PACK=1 needs SPARSE_TIER_HOST_BITS=4")
+        return packkv.block_bytes()
+    return hkv * bs * host_row_width(w) * nlayers
+
+
 def sketch_row_bytes(r: int) -> int:
     """Sketch bytes per token and KV head; mirrors pth_flash_attn.sparse_kv.sketch_row_bytes (SPARSE_SKETCH_BITS)."""
     return (r if int(os.environ.get("SPARSE_SKETCH_BITS", "8")) == 8 else r // 2) + 2
@@ -275,12 +296,23 @@ class TierRuntime:
         self.WH = host_row_width(W)  # S4: 272 with SPARSE_TIER_HOST_BITS=4 (int4 host tier), else W
         self.host4 = self.WH != W
         if self.spill:
-            self.HB = host_pool_blocks(self.max_len, self.max_reqs, BS, HKV * BS * self.WH * L)
+            self.HB = host_pool_blocks(self.max_len, self.max_reqs, BS, host_block_bytes(HKV, BS, W, L))
             assert self.HB == dims["HB"], (self.HB, dims["HB"])  # the G-1 reserve was sized from dims
         else:
             assert not self.host4, "SPARSE_TIER_HOST_BITS=4 needs SPARSE_TIER_SPILL=1"
             self.HB = NB
-        self.mirror = HostKVMirror(L, self.HB, HKV, BS, self.WH, device=dev)
+        self.pack = self.spill and self.host4 and packkv.enabled()
+        if self.pack:  # lossless Huffman-packed int4 host tier (sparsekv/packkv.py)
+            self.mirror = packkv.PackedHostMirror(L, self.HB, HKV, BS, packkv.PackTables.load(packkv.tables_path()),
+                                                  device=dev)
+            fr, _ = torch.cuda.mem_get_info()
+            _log("tier: packed host tier: GPU free after mirror init %d MB, torch alloc %d MB", fr >> 20,
+                 torch.cuda.memory_allocated() >> 20)
+            _log("tier: packed host tier: tables %s, %d B pages, %s pages/layer, budget %s B/block-layer (raw %d)",
+                 self.mirror.t.digest(), self.mirror.P, self.mirror.NP,
+                 packkv.layer_block_bytes(self.mirror.t).tolist(), HKV * BS * self.WH)
+        else:
+            self.mirror = HostKVMirror(L, self.HB, HKV, BS, self.WH, device=dev)
         self.host_free = list(range(self.HB - 1, -1, -1))
         nslots = self.max_reqs + 1  # slot max_reqs = dummy for CUDA-graph padding rows
         self.hot_global = "Hg" in dims  # S14: one pool keyed by host token (see hot_global_enabled)
@@ -316,7 +348,10 @@ class TierRuntime:
         # S5: int4 landing buffer + copy stream for the exact-suffix prefetch (allocated before graph capture, counted
         # in gpu_extra_bytes as tier_s5_landing). None -> exact suffixes stage through the UVA dequant kernel instead.
         self.s5_land = (torch.empty((maxblk + 1, HKV, BS, self.WH), dtype=torch.int8, device=dev)
-                        if self.spill and self.host4 and s5_landing_enabled() else None)
+                        if self.spill and self.host4 and s5_landing_enabled() and not self.pack else None)
+        if self.spill and self.pack and s5_landing_enabled():  # packed: page slots, filled by a side-stream kernel
+            self.s5_land = torch.empty((maxblk + 1) * self.mirror.land_bytes_per_block(), dtype=torch.uint8, device=dev)
+        self.s5_nland = maxblk + 1 if self.s5_land is not None else 0
         self.s5_stream = torch.cuda.Stream(device=dev) if self.s5_land is not None else None
         self.stage_serial = self.spill and stage_serial_enabled()
         self._s5_pf = None  # in-flight prefetch: {"key", "l", "rid", "ev", "n"}
@@ -471,6 +506,16 @@ class TierRuntime:
             if getattr(self, "shared_plan", False):
                 self.stats["shared_plan"] = list(self._plan_counts) + (
                     [int(self.plan_diff)] if self._plan_check else [])  # [computed, reused(, differing entries)]
+            if torch.cuda.is_available():  # GPU headroom (all modes): free + allocator-cached, peak allocated
+                fr, _ = torch.cuda.mem_get_info()
+                al, rs = torch.cuda.memory_allocated(), torch.cuda.memory_reserved()
+                self.stats["gpu_mem_mb"] = {"free": fr >> 20, "alloc": al >> 20, "reserved": rs >> 20,
+                                            "headroom": (fr + rs - al) >> 20,
+                                            "peak_alloc": torch.cuda.max_memory_allocated() >> 20}
+            if getattr(self, "pack", False):
+                ms = self.mirror.stats
+                self.stats["pack"] = dict(ms, ratio=round(ms["bytes_written"] / max(1, ms["raw_bytes"]), 4),
+                                          pool_free=round(self.mirror.pool_free_frac(), 4))
             _log("tier: stats %s hot[hit,miss,resident]=%s suffix[hit,host,resident]=%s verify[diff,compared]=%s",
                  self.stats, self.hot.stats.tolist(), self.sf_stats.tolist(), self.vcount.tolist())
 
@@ -528,11 +573,24 @@ class TierRuntime:
             # S14: pool rows are keyed by host token, so rows cached from these host blocks die with the old content
             self.hot.invalidate_host_blocks(self.h2d(list(hids), torch.int64), self.BS)
             self.stats["hot_invalidated_blocks"] = self.stats.get("hot_invalidated_blocks", 0) + len(hids)
+        if len(gids) and not getattr(self, "_memlog_done", False) and torch.cuda.is_available():
+            self._memlog_done = True
+            fr, _ = torch.cuda.mem_get_info()
+            _log("tier: first spill (%d blocks, pack=%s): GPU free %d MB, torch alloc %d MB, reserved %d MB", len(gids),
+                 getattr(self, "pack", False), fr >> 20, torch.cuda.memory_allocated() >> 20,
+                 torch.cuda.memory_reserved() >> 20)
+        if getattr(self, "pack", False) and len(gids):
+            dv = self.h2d(list(gids) + list(hids), torch.int32)
+            self.mirror.write_blocks(self.kv_by_slot, [l for l in range(self.L) if self.layers_group(l) == g],
+                                     dv[:len(gids)], dv[len(gids):], [int(h) for h in hids])
+
         for l in range(self.L):
             if self.layers_group(l) != g:
                 continue
             kv = self.kv_by_slot[l]
-            if self.host4:  # quantise on the GPU and write straight into pinned host memory (UVA)
+            if getattr(self, "pack", False):
+                pass  # written above for all layers of the group
+            elif self.host4:  # quantise on the GPU and write straight into pinned host memory (UVA)
                 if ids4 is None:
                     dv = self.h2d(list(gids) + list(hids), torch.int32)
                     ids4 = (dv[:len(gids)], dv[len(gids):])
@@ -705,10 +763,31 @@ class TierRuntime:
                                                   str(sk[1].dtype)],
                "mamba_item_names": self.mamba_item_names,
                "mamba": {g: [(list(h.shape[1:]), str(h.dtype)) for h in hs] for g, hs in sorted(self.mamba_host.items())}}
+        if getattr(self, "pack", False):
+            lay["pack"] = {"tables": self.mirror.t.digest(), "page": self.mirror.P, "fmt": 2}
         return lay
 
     def block_kv_parts(self, hb: int) -> list[torch.Tensor]:
+        if getattr(self, "pack", False):
+            return self.mirror.block_parts(hb)[0]
         return [self.mirror.host[l, hb] for l in range(self.L)]
+
+    def block_kv_meta(self, hb: int) -> dict | None:
+        """Shelf header extras of block hb (packed tier: per-layer byte lengths), else None."""
+        return self.mirror.block_parts(hb)[1] if getattr(self, "pack", False) else None
+
+    def block_restore_parts(self, hb: int, header: dict) -> list[torch.Tensor]:
+        """Packed tier: allocate block hb's pages from the shelf header and return the views to read into."""
+        return self.mirror.restore_parts(hb, header.get("meta"), self.disk_stream)
+
+    def _fill_from_host(self, l: int, dst, dst_ids, src_ids) -> None:
+        """Whole host blocks of layer l -> pthfa int8 blocks (int4 dequant, packed decode, or plain copy)."""
+        if getattr(self, "pack", False):
+            self.mirror.fill_blocks(l, dst, dst_ids, src_ids)
+        elif self.host4:
+            copy_blocks_from_host4(dst, dst_ids, self.mirror.dev[l], src_ids)
+        else:
+            copy_blocks(dst, dst_ids, self.mirror.dev[l], src_ids)
 
     def sketch_rows_view(self, l: int, hb: int):
         q8, sc = self.sketch[l]
@@ -827,12 +906,14 @@ class TierRuntime:
             sp = self._spilled(group, bt, seq_lens, slots)
             gbt = torch.where(sp, torch.full_like(bt, -1), bt).contiguous()
             hbt = self._host_bt(bt, slots)
+        pkw = {"packed": (self.mirror, slot_l)} if getattr(self, "pack", False) else {}
+        hdev = st_kv if pkw else self.mirror.dev[slot_l]
         if getattr(self, "hot_global", False):
-            gather_rows_tiered_global(kv, gbt, self.mirror.dev[slot_l], hbt, idx, n_valid, st_kv, st_bt,
-                                      self.hot, slot_l, slots, self.scratch, cached_slots=self.max_reqs)
+            gather_rows_tiered_global(kv, gbt, hdev, hbt, idx, n_valid, st_kv, st_bt,
+                                      self.hot, slot_l, slots, self.scratch, cached_slots=self.max_reqs, **pkw)
         else:
-            gather_rows_tiered(kv, gbt, self.mirror.dev[slot_l], hbt, idx, n_valid, st_kv, st_bt,
-                               self.hot, slot_l, slots, self.scratch)
+            gather_rows_tiered(kv, gbt, hdev, hbt, idx, n_valid, st_kv, st_bt,
+                               self.hot, slot_l, slots, self.scratch, **pkw)
         if self.verify and ref_gather is not None and not self.spill:
             # SPARSE_TIER_VERIFY=1 (shadow mode only): stage again with the plain GPU gather and count differing
             # bytes in the valid columns -- must stay 0
@@ -924,8 +1005,8 @@ class TierRuntime:
             bt[r, :nblk] = torch.arange(nxt, nxt + nblk, dtype=bt.dtype, device=bt.device)
             nxt += nblk
         if h4d:
-            copy_blocks_from_host4(self.pf_kv, torch.tensor(h4d, dtype=torch.int32, device=kv.device), self.mirror.dev[l],
-                                   torch.tensor(h4s, dtype=torch.int32, device=kv.device))
+            self._fill_from_host(l, self.pf_kv, torch.tensor(h4d, dtype=torch.int32, device=kv.device),
+                                 torch.tensor(h4s, dtype=torch.int32, device=kv.device))
         return self.pf_kv, dataclasses.replace(part, block_table=bt)
 
     # ---------------------------------------------------------------- S4: prefill of sparse layers (eager path)
@@ -1157,8 +1238,7 @@ class TierRuntime:
         copied = False
         for p in order:
             if p["mode"] == "dense" and not copied and not p.get("serial"):
-                (copy_blocks_from_host4 if self.host4 else copy_blocks)(self.pf_kv, self._pp_h[0], self.mirror.dev[l],
-                                                                        self._pp_h[1])
+                self._fill_from_host(l, self.pf_kv, self._pp_h[0], self._pp_h[1])
                 copy_blocks(self.pf_kv, self._pp_g[0], kv, self._pp_g[1])
                 copied = True
             r, ql = p["r"], p["ql"]
@@ -1216,14 +1296,15 @@ class TierRuntime:
         if pf is not None and pf["l"] == l and pf["rid"] == p["rid"] and pf["step"] == self.stats["steps"]:
             torch.cuda.current_stream(self.dev).wait_event(pf["ev"])
             self._s5_pf = None
-            if nh:
+            if nh and getattr(self, "pack", False):
+                self.mirror.fill_blocks(l, self.pf_kv, p["x_h"][0], p["x_land"], land=self.s5_land)
+            elif nh:
                 copy_blocks_from_host4(self.pf_kv, p["x_h"][0], self.s5_land, p["x_land"])
             self.stats["s5_dma_blocks"] += nh
             if l + 1 < self.L:
                 self._s5_kick(l + 1, p)  # the copy stream waits for the dequant above (wait_stream)
         elif nh:
-            (copy_blocks_from_host4 if self.host4 else copy_blocks)(self.pf_kv, p["x_h"][0], self.mirror.dev[l],
-                                                                    p["x_h"][1])
+            self._fill_from_host(l, self.pf_kv, p["x_h"][0], p["x_h"][1])
             self.stats["s5_uva_blocks"] += nh
         if ng:
             copy_blocks(self.pf_kv, p["x_g"][0], kv, p["x_g"][1])
@@ -1238,12 +1319,14 @@ class TierRuntime:
         if self.s5_land is None:
             return
         nh = p["x_n"][0]
-        if nh == 0 or nh > self.s5_land.shape[0]:
+        if nh == 0 or nh > self.s5_nland:
             return
         s = self.s5_stream
         s.wait_stream(torch.cuda.current_stream(self.dev))
         with torch.cuda.stream(s):
-            for h0, i0, n in p["x_runs"]:
+            if getattr(self, "pack", False):
+                self.mirror.land_blocks(l, p["x_h"][1], p["x_land"], self.s5_land)
+            for h0, i0, n in ([] if getattr(self, "pack", False) else p["x_runs"]):
                 self.s5_land[i0:i0 + n].copy_(self.mirror.host[l, h0:h0 + n], non_blocking=True)
         ev = torch.cuda.Event()
         ev.record(s)
@@ -1288,13 +1371,15 @@ class TierRuntime:
             self._sf_bt = torch.arange(max(ns, 16) * nbs, dtype=torch.int32, device=self.dev).view(-1, nbs)
         st_bt = self._sf_bt[:ns]
         if getattr(self, "hot_global", False):  # S14: pad_slots >= cached_slots -> rows never touch the pool
-            gather_rows_tiered_global(kv, gbt, self.mirror.dev[l], hbt, idx, nv, self.pf_kv, st_bt, self.hot, l,
-                                      self.pad_slots[:ns], self.sf_scratch, cached_slots=self.max_reqs,
-                                      stats=self.sf_stats)
+            pkw = {"packed": (self.mirror, l)} if getattr(self, "pack", False) else {}
+            gather_rows_tiered_global(kv, gbt, self.pf_kv if pkw else self.mirror.dev[l], hbt, idx, nv, self.pf_kv,
+                                      st_bt, self.hot, l, self.pad_slots[:ns], self.sf_scratch,
+                                      cached_slots=self.max_reqs, stats=self.sf_stats, **pkw)
             return self.pf_kv, st_bt, nv
-        gather_rows_tiered(kv, gbt, self.mirror.dev[l], hbt, idx, nv, self.pf_kv, st_bt, self.hot, l,
-                           self.pad_slots[:ns], self.sf_scratch, stats=self.sf_stats,
-                           cache_rows=False)  # padding slot only: C may exceed hot.H (KSEL 16K crash fix)
+        pkw = {"packed": (self.mirror, l)} if getattr(self, "pack", False) else {}
+        gather_rows_tiered(kv, gbt, self.pf_kv if pkw else self.mirror.dev[l], hbt, idx, nv, self.pf_kv, st_bt,
+                           self.hot, l, self.pad_slots[:ns], self.sf_scratch, stats=self.sf_stats,
+                           cache_rows=False, **pkw)  # padding slot only: C may exceed hot.H (KSEL 16K crash fix)
         return self.pf_kv, st_bt, nv
 
     def group_of(self, layer_name: str) -> tuple[int, int] | None:
@@ -2311,9 +2396,8 @@ class HostTierConnector(KVConnectorBase_V1, SupportsHMA):
             max_reqs = int(vllm_config.scheduler_config.max_num_seqs)
             spec = self._kvc.kv_cache_groups[g].kv_cache_spec
             nsparse = len(sparse_layer_ids())
-            row = spec.num_kv_heads * host_row_width(2 * (spec.head_size + 4))  # host bytes per token (2080 / 1088 B)
-            self.hc = HostCache(host_pool_blocks(max_len, max_reqs, self.bs, row * self.bs * nsparse,
-                                                 check_ram=False))  # == TierRuntime.HB
+            bbytes = host_block_bytes(spec.num_kv_heads, self.bs, 2 * (spec.head_size + 4), nsparse)
+            self.hc = HostCache(host_pool_blocks(max_len, max_reqs, self.bs, bbytes, check_ram=False))  # == TierRuntime.HB
             _HOST_CACHE = self.hc
             global _MAMBA_HOST
             if host_mamba_slots() > 0:
@@ -2959,7 +3043,15 @@ class HostTierConnector(KVConnectorBase_V1, SupportsHMA):
         @torch.inference_mode()
         def one(i):
             sk = [torch.empty_like(t) for t in tmpl]
-            ok = self.disk.read_into("kv", job["kx"][i], _RT.block_kv_parts(job["hbs"][i]) + sk)
+            if getattr(_RT, "pack", False):  # packed tier: pages sized from the file header
+                hb = job["hbs"][i]
+                ok = self.disk.read_into("kv", job["kx"][i], lambda h, hb=hb: _RT.block_restore_parts(hb, h) + sk)
+                if ok:
+                    _RT.mirror.finish_restore(hb)
+                else:
+                    _RT.mirror.drop_restore(hb)
+            else:
+                ok = self.disk.read_into("kv", job["kx"][i], _RT.block_kv_parts(job["hbs"][i]) + sk)
             if ok:
                 _RT.write_sketch_rows(job["hbs"][i], sk)
             return ok
@@ -3194,6 +3286,10 @@ class HostTierConnector(KVConnectorBase_V1, SupportsHMA):
             fence.synchronize()
             n = 0
             for k, parent, b, hb in items:
+                if getattr(_RT, "pack", False):  # packed tier: variable-length parts, lengths in the header
+                    n += self.disk.write("kv", k, _RT.block_kv_parts(hb) + _RT.read_sketch_rows(hb), parent, b,
+                                         meta=_RT.block_kv_meta(hb))
+                    continue
                 n += self.disk.write("kv", k, _RT.block_kv_parts(hb) + _RT.read_sketch_rows(hb), parent, b)
             for k, sl in gdn:
                 n += self.disk.write("gdn", k, _RT.mamba_slot_parts(sl))

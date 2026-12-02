@@ -5,7 +5,7 @@ cards (RTX 3090 Ti on PCIe x16, RTX 3090 on x4), each serving 4 × 250K agents. 
 limit. Both cards are power-bound in prefill, so absolute prefill times depend on the power limit. Per-test method and
 tables: [`eval/prefill/README.md`](../eval/prefill/README.md).
 
-## v1.3 (2026-12-02): NVMe session shelf, retained contexts, host-pool guard
+## v1.3 (2026-12-02): NVMe session shelf, retained contexts, host-pool guard, packed host tier
 
 Details, knobs and numbers: [`v13-shelf-guard.md`](v13-shelf-guard.md).
 
@@ -21,6 +21,9 @@ Details, knobs and numbers: [`v13-shelf-guard.md`](v13-shelf-guard.md).
   `SPARSE_TIER_HOST_GB` to slots x typical context.
 - **Deep-prefix selected prefill** (opt-in, `SPARSE_TIER_SUFFIX_MIN_PREFIX`): returning turns past 100K attend only
   to sketch-selected prefix blocks; 4K/16K new tokens at 235K: 1.95x / 2.07x faster, decision gate same class.
+- **Packed host tier** (opt-in, `SPARSE_TIER_HOST_PACK=1`): lossless Huffman coding of the 4-bit host KV mirror,
+  about 19% more host blocks in the same RAM, bit-identical outputs; with 8 deep agents per card +38% / +44% decode
+  tok/s and returning wait p50 8-16 s instead of 32-77 s on the same card.
 
 ## v1.2 (2026-11-11): more agents per card, a larger draft vocabulary, reproducible builds
 

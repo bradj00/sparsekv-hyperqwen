@@ -66,3 +66,25 @@ CPU test: `sparsekv/test_sparsepf_cpu.py`.
 | returning turn, 16K new tokens at 235K context | 37.1 s | 17.9 s (2.07x) |
 | 200K-deep decision set, chained turns (8 items) | 7/8 actions | 8/8 actions, recall 100% |
 | 220-decision gate | 89.1% | 87.3% (paired -1.8 [-5.9, +2.3]), 0 errors |
+
+## Packed host tier (off by default)
+`SPARSE_TIER_HOST_PACK=1` stores the 4-bit host KV mirror Huffman-coded (lossless, static tables shipped in
+`sparsekv/pack_tables.npz`) in fixed-size pages instead of fixed 4-bit blocks. Decoded rows are bit-identical to the
+unpacked tier, so outputs do not change (decision gate: 40/40 identical tokens and logprobs). The same host RAM holds
+about 19% more blocks (958 vs 805 at 12 GB, packed ratio 0.816). Deep prefills fetch packed pages on a side stream
+into a GPU landing buffer and decode from device memory. Shelf files written with packing on carry a different
+fingerprint, so shelves written without packing are not read (cold start after turning it on). The GPU sketch rows
+grow with the host pool, which costs about 13 GPU blocks; lower `GPU_UTIL` by about 0.01 to keep driver-free memory
+headroom. `SPARSE_TIER_HOST_PACK_PAGE` (8192) and `SPARSE_TIER_HOST_PACK_MARGIN` (0.03) are the defaults; leave them
+unset. Tests: `TRITON_INTERPRET=1 python -m sparsekv.test_packkv_cpu <dump layer dir> 2` (CPU, bit-exact against the
+reference encoder/decoder, shelf-file round trip) and `python -m sparsekv.test_packkv_gpu <dump dir> <tables> 64` on a
+card.
+
+Same card, 8 deep agents, 8 slots, 12 GB host pool, guard + shelf, 14 min measured, both orders:
+
+| card | arm | decode tok/s (all busy) | returning wait p50 / p90 | returning prompt reused (of best) |
+|---|---|---|---|---|
+| RTX 3090 (x4) | unpacked | 187.6 | 32.3 / 267 s | 0.77 |
+| RTX 3090 (x4) | packed | 259.5 (+38%) | 8.4 / 34 s | 0.96 |
+| RTX 3090 Ti (x16) | unpacked | 173.1 | 77.3 / 339 s | 0.67 |
+| RTX 3090 Ti (x16) | packed | 248.8 (+44%) | 16.4 / 44 s | 0.96 |

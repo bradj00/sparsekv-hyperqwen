@@ -429,8 +429,10 @@ class DiskStore:
         return freed
 
     # ---------------------------------------------------------------- write
-    def write(self, kind: str, key: str, parts: list[torch.Tensor], parent: str | None = None, depth: int = 0) -> int:
-        """Write parts (contiguous CPU tensors, pinned or not) as one file. Returns bytes written (0 if present)."""
+    def write(self, kind: str, key: str, parts: list[torch.Tensor], parent: str | None = None, depth: int = 0,
+              meta: dict | None = None) -> int:
+        """Write parts (contiguous CPU tensors, pinned or not) as one file. Returns bytes written (0 if present).
+        meta: optional JSON-able extras stored in the header (packed tier: per-layer byte lengths)."""
         if (kind, key) in self.idx:
             return 0
         views = [_bytes_view(t) for t in parts]
@@ -438,6 +440,8 @@ class DiskStore:
         crcs = [zlib.crc32(v) for v in views] if self.verify else []
         hdr = {"magic": MAGIC, "version": FORMAT_VERSION, "fp": self.fp, "kind": kind, "key": key, "parent": parent,
                "depth": depth, "payload": sum(sizes), "parts": sizes, "crc32": crcs, "created": time.time()}
+        if meta is not None:
+            hdr["meta"] = meta
         raw = json.dumps(hdr).encode()
         assert len(raw) < HDR, "disk tier header overflow"
         p = self.path(kind, key)
@@ -471,9 +475,10 @@ class DiskStore:
         return need
 
     # ---------------------------------------------------------------- read
-    def read_into(self, kind: str, key: str, dsts: list[torch.Tensor]) -> bool:
+    def read_into(self, kind: str, key: str, dsts) -> bool:
         """Read a file straight into the given CPU tensors (sizes must match the parts). False (and the file is
-        deleted) on a missing, torn, foreign or corrupt file -- the caller falls back to recompute."""
+        deleted) on a missing, torn, foreign or corrupt file -- the caller falls back to recompute.
+        dsts may be a callable(header) -> list of tensors (packed tier: sizes come from the header)."""
         peer = self.peer_path(kind, key) if (kind, key) not in self.idx else None
         p = peer or self.path(kind, key)
         opened = None
@@ -481,6 +486,10 @@ class DiskStore:
             with open(p, "rb", buffering=0) as f:
                 opened = os.fstat(f.fileno())
                 h = json.loads(f.read(HDR).rstrip(b"\0").decode())
+                if callable(dsts):
+                    if not isinstance(h, dict) or h.get("magic") != MAGIC or h.get("fp") != self.fp or h.get("key") != key:
+                        raise ValueError("header mismatch")
+                    dsts = dsts(h)
                 if (not isinstance(h, dict) or h.get("magic") != MAGIC or h.get("fp") != self.fp or h.get("key") != key
                         or h.get("version") != FORMAT_VERSION
                         or self.verify and len(h.get("crc32", [])) != len(dsts)
