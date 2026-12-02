@@ -1,0 +1,1233 @@
+diff --git a/pth_flash_attn/sparse_kv.py b/pth_flash_attn/sparse_kv.py
+index 154828c..7a88f6e 100644
+--- a/pth_flash_attn/sparse_kv.py
++++ b/pth_flash_attn/sparse_kv.py
+@@ -196,7 +196,7 @@ class LayerSparse:
+         self.sk_scale = None
+         tier = _tier_runtime()
+         rows = tier.sketch_rows(nb, bs) if tier is not None else nb * bs + 1
+-        rq = r if sketch_bits() == 8 else r // 2  # S4: SPARSE_SKETCH_BITS=4 packs two int4 dims per byte
++        rq = {8: r, 4: r // 2, 2: r // 4}[sketch_bits()]  # S4 int4 / KVSHRINK-SK2 int2
+         self.sk_q8 = torch.zeros(rows, hkv, rq, dtype=torch.int8, device=dev)
+         self.sk_scale = torch.zeros(rows, hkv, dtype=torch.float16, device=dev)
+         if tier is not None:
+@@ -238,6 +238,7 @@ class LayerSparse:
+             c.ksel, c.sink, c.win, scale,
+             **c.select_kwargs(part.max_query_len, kv_cache.shape[2]), **extra,
+         )
++        self.last_idx = idx  # KVSHRINK-SUMMARY
+         st_kv, st_bt = _STAGING[kv_cache.device]
+         if nreq > st_bt.shape[0]:
+             raise RuntimeError(
+@@ -362,14 +363,14 @@ def gpu_reserve_bytes(vllm_config, kv_budget: int) -> tuple[int, dict[str, int]]
+ def sketch_bits() -> int:
+     """SPARSE_SKETCH_BITS: 8 (default, int8 rank-r sketch) or 4 (S4: int4, two values per byte; half the GPU bytes)."""
+     b = int(os.environ.get("SPARSE_SKETCH_BITS", "8"))
+-    if b not in (4, 8):
+-        raise ValueError(f"sparse_kv: SPARSE_SKETCH_BITS={b} (expected 4 or 8)")
++    if b not in (2, 4, 8):
++        raise ValueError(f"sparse_kv: SPARSE_SKETCH_BITS={b} (expected 2, 4 or 8)")
+     return b
+ 
+ 
+ def sketch_row_bytes(r: int) -> int:
+     """Sketch bytes per token and KV head (values + fp16 scale)."""
+-    return (r if sketch_bits() == 8 else r // 2) + 2
++    return {8: r, 4: r // 2, 2: r // 4}[sketch_bits()] + 2
+ 
+ 
+ def install_memory_reserve() -> None:
+@@ -519,3 +520,5 @@ def decode_sparse(attn_metadata) -> bool:
+     if _FAMILY is not None:
+         return _FAMILY == "sparse"
+     return bool(getattr(attn_metadata, "sparse_decode", True))
++# KVSHRINK-SK2
++# KVSHRINK-SUMMARY
+diff --git a/pth_flash_attn/vllm_backend.py b/pth_flash_attn/vllm_backend.py
+index 2d4673d..135fd42 100644
+--- a/pth_flash_attn/vllm_backend.py
++++ b/pth_flash_attn/vllm_backend.py
+@@ -765,6 +765,7 @@ class PthFlashAttnImpl(TritonAttentionImpl):
+             assert self._no_workspace is not None
+             ws_o = ws_lse = self._no_workspace
+         t0, t1 = part.token_start, part.token_end
++        self._kvs_lse = (ws_lse, plan.num_splits)  # KVSHRINK-FAST: split partial LSEs for the summary merge
+         k, v, ks, vs = caches
+         ops.pth_flash_attn_fwd(
+             output if (t0 == 0 and t1 == output.shape[0]) else output[t0:t1],
+@@ -839,6 +840,7 @@ class PthFlashAttnImpl(TritonAttentionImpl):
+         lname = getattr(layer, "layer_name", "") or ""
+         if attn_metadata.decode is not None:
+             part = attn_metadata.decode
++            dpart0 = part
+             if tier is not None and not sp:
+                 part = tier.window_part(lname, part, 0)
+             # Dense/sparse switch: decided on the host per step (or fixed by the
+@@ -852,13 +854,20 @@ class PthFlashAttnImpl(TritonAttentionImpl):
+                 st_kv, st_bt, n_valid = sp.select_and_stage(
+                     part, query, kv_cache, self.scale
+                 )
++                part0 = part
+                 part = dataclasses.replace(part, seq_lens=n_valid, block_table=st_bt)
+                 self._run_slice(
+                     part, query, output, sparse_kv.staging_views(self, st_kv),
+                     attn_metadata.causal,
+                 )
++                if tier is not None and getattr(tier, "summ_on", False):  # KVSHRINK-SUMMARY
++                    c = sparse_kv.cfg()
++                    tier.summary_merge(lname, part0, query, output, st_kv, st_bt, getattr(sp, "last_idx", None),
++                                       n_valid, self.scale, c.ksel, c.win, lse=getattr(self, "_kvs_lse", None))
+             else:
+                 self._run_slice(part, query, output, caches, attn_metadata.causal)
++                if tier is not None and not sp and getattr(tier, "summ_on", False):  # KVSHRINK-LOCAL
++                    tier.local_merge(lname, dpart0, part, query, output, kv_cache, 0, self.scale, 10)
+         if attn_metadata.prefill is not None:
+             part = attn_metadata.prefill
+             pcaches = caches
+@@ -875,7 +884,13 @@ class PthFlashAttnImpl(TritonAttentionImpl):
+                         pf_kv, part = staged
+                         pcaches = sparse_kv.staging_views(self, pf_kv, attr="_tier_pf_views")
+                 else:
++                    ppart0 = part
+                     part = tier.window_part(lname, part, r0)
++                    self._run_slice(part, query, output, pcaches, attn_metadata.causal)
++                    if getattr(tier, "summ_on", False):  # KVSHRINK-LOCAL
++                        tier.local_merge(lname, ppart0, part, query, output, kv_cache, r0, self.scale,
++                                         int(part.max_query_len))
++                    return output
+             self._run_slice(part, query, output, pcaches, attn_metadata.causal)
+         return output
+ 
+@@ -884,3 +899,6 @@ class PthFlashAttnImpl(TritonAttentionImpl):
+ if __import__("os").environ.get("SPARSE_KV_DUMP_DIR"):
+     from pth_flash_attn import kv_dump as _kv_dump
+     _kv_dump.install(PthFlashAttnImpl)
++# KVSHRINK-SUMMARY
++# KVSHRINK-LOCAL
++# KVSHRINK-FAST
+diff --git a/sparsekv/ref.py b/sparsekv/ref.py
+index e5b201f..f9b1321 100644
+--- a/sparsekv/ref.py
++++ b/sparsekv/ref.py
+@@ -33,7 +33,11 @@ def write_sketch(key, slot_mapping, basis_l, sk_q8, sk_scale) -> None:
+     z = torch.einsum("thd,hrd->thr", k, basis_l)  # [n, Hkv, r]
+     amax = z.abs().amax(dim=-1).clamp_min(1e-6)  # [n, Hkv]
+     r = basis_l.shape[1]
+-    if sk_q8.shape[-1] == r // 2:  # S4 int4 sketch: byte j = dim j (low nibble) | dim j + r/2 (high nibble)
++    if sk_q8.shape[-1] == r // 4:  # KVSHRINK-SK2 int2 sketch (odd levels)
++        scale = (0.498 * z.pow(2).mean(-1).sqrt()).to(torch.float16).float()
++        c = (torch.floor(z / (2 * scale.unsqueeze(-1))) + 2).clamp_(0, 3).to(torch.int32)
++        q = pack_int2(c)
++    elif sk_q8.shape[-1] == r // 2:  # S4 int4 sketch: byte j = dim j (low nibble) | dim j + r/2 (high nibble)
+         scale = amax / 7.0
+         q4 = torch.round(z / scale.unsqueeze(-1)).clamp_(-7, 7).to(torch.int32)
+         q = pack_int4(q4)
+@@ -54,6 +58,19 @@ def pack_int4(q4):
+     return (hi * 16 + (lo & 15)).to(torch.int8)
+ 
+ 
++def pack_int2(c):
++    """[..., r] codes 0..3 -> [..., r/4] int8: byte j = c[j] | c[j+r/4]<<2 | c[j+r/2]<<4 | c[j+3r/4]<<6."""
++    q = c.shape[-1] // 4
++    v = sum(c[..., i * q:(i + 1) * q].to(torch.int32) << (2 * i) for i in range(4))
++    return torch.where(v > 127, v - 256, v).to(torch.int8)
++
++
++def unpack_int2(b):
++    """Inverse of pack_int2 -> [..., r] odd levels (2c - 3)."""
++    x = b.to(torch.int32)
++    return torch.cat([((x >> (2 * i)) & 3) * 2 - 3 for i in range(4)], dim=-1)
++
++
+ def unpack_int4(b):
+     """Inverse of pack_int4: [..., r/2] int8 -> [..., r] int32 (sign-extended nibbles)."""
+     x = b.to(torch.int32)
+@@ -62,6 +79,8 @@ def unpack_int4(b):
+ 
+ def sketch_values(sk_q8, r):
+     """Sketch rows as [..., r] numbers (int8 or unpacked int4)."""
++    if sk_q8.shape[-1] == r // 4:
++        return unpack_int2(sk_q8)
+     return unpack_int4(sk_q8) if sk_q8.shape[-1] == r // 2 else sk_q8
+ 
+ 
+@@ -170,3 +189,4 @@ def gather_rows(kv, block_table, idx, n_valid, staging_kv, staging_bt) -> None:
+     sb, so = src_blk.reshape(-1, 1), src_off.reshape(-1, 1)
+     db, do = dst_blk.reshape(-1, 1), dst_off.reshape(-1, 1)
+     staging_kv[db, h, do] = kv[sb, h, so]
++# KVSHRINK-SK2
+diff --git a/sparsekv/summary.py b/sparsekv/summary.py
+index dbe856d..3e91fe7 100644
+--- a/sparsekv/summary.py
++++ b/sparsekv/summary.py
+@@ -15,6 +15,7 @@ block is mirrored (block_stats). Per decode step: sums of the picked rows per bl
+ pick_sums), then summ_merge, which also zeroes the workspace entries it read. All kernels are CUDA-graph safe.
+ """
+ from __future__ import annotations
++import os  # KVSHRINK-FAST
+ 
+ import math
+ 
+@@ -76,8 +77,7 @@ def summ_merge_ref(q, out, st_rows, idx, n_valid, seq_len, stats_by_block, scale
+             pv = v[:ksel, h][pm] if cnt else torch.zeros(0, D)
+             mk = (bs * st[0] - pk.sum(0)) / m
+             mv = (bs * st[1] - pv.sum(0)) / m
+-            e2 = (bs * st[2] - (pk * pk).sum(0)) / m
+-            var = (e2 - mk * mk).clamp_min(0)
++            var = (st[2] - st[0] * st[0]).clamp_min(0)  # KVSHRINK-FV: full-block variance
+             sl_.append(mk); sv_.append(mv); s2_.append(var); ls_.append(math.log(m))
+         if not sl_:
+             continue
+@@ -145,8 +145,7 @@ if triton is not None:
+         v = v * vs
+         w = ws_ptr + r * W0 + h * W1 + blk[:, None] * W2 + d[None, :]
+         tl.atomic_add(w, k, mask=m2)
+-        tl.atomic_add(w + 256, v, mask=m2)
+-        tl.atomic_add(w + 512, k * k, mask=m2)
++        tl.atomic_add(w + 256, v, mask=m2)  # KVSHRINK-FV: no K^2 sums (variance from the full block)
+         tl.atomic_add(cnt_ptr + r * CN0 + h * CN1 + blk, tl.where(ok, 1.0, 0.0), mask=ok)
+ 
+     @triton.jit
+@@ -183,8 +182,8 @@ if triton is not None:
+             sblk = tl.load(sbt_ptr + r * SBT0 + j // BS, mask=jok, other=0).to(tl.int64)
+             rowp = stg_ptr + sblk[:, None] * G0 + h * G1 + (j % BS)[:, None] * G2
+             k = tl.load(rowp + d[None, :], mask=jok[:, None], other=0).to(tl.bfloat16)  # int8 exact in bf16
+-            ks = tl.load((rowp + 256).to(tl.pointer_type(tl.float32)), mask=jok, other=0.0)
+-            s = tl.dot(qb, tl.trans(k)) * (ks[None, :] * scale)  # bf16 tensor cores, fp32 accumulate (= pthfa)
++            ks = tl.load((rowp + 256).to(tl.pointer_type(tl.float32)), mask=jok[:, None], other=0.0)  # [BT, 1]
++            s = tl.dot(qb, tl.trans(k)) * (tl.trans(ks) * scale)  # bf16 tensor cores, fp32 accumulate (= pthfa)
+             s = tl.where((j[None, :] <= lim[:, None]) & jok[None, :], s, -1.0e30)
+             mn = tl.maximum(m_i, tl.max(s, 1))
+             l_i = l_i * tl.exp(m_i - mn) + tl.sum(tl.exp(s - mn[:, None]), 1)
+@@ -195,7 +194,7 @@ if triton is not None:
+         lsum = tl.zeros([MT], dtype=tl.float32)
+         acc = tl.zeros([MT, 256], dtype=tl.float32)
+         nel = tl.where(sparse, tl.maximum(sl - WIN, 0) // BS, 0)
+-        q2 = q * q
++        q2b = (q * q).to(tl.bfloat16)
+         for b0 in range(0, nzero, BB):
+             b = b0 + tl.arange(0, BB)
+             bin_ = b < nzero
+@@ -221,16 +220,16 @@ if triton is not None:
+             uk = (BS * mk - pk) * inv[:, None]
+             uv = (BS * mv - pv) * inv[:, None]
+             var = tl.maximum((BS * m2 - p2) * inv[:, None] - uk * uk, 0.0)
+-            s = (tl.dot(q, tl.trans(uk), input_precision="ieee") * scale
++            s = (tl.dot(qb, tl.trans(uk.to(tl.bfloat16))) * scale
+                  + tl.log(tl.maximum(mcnt, 1.0))[None, :]
+-                 + 0.5 * scale * scale * tl.dot(q2, tl.trans(var), input_precision="ieee"))
++                 + 0.5 * scale * scale * tl.dot(q2b, tl.trans(var.to(tl.bfloat16))))
+             s = tl.where(el[None, :], s, -1.0e30)
+             mn = tl.maximum(ms, tl.max(s, 1))
+             a = tl.exp(ms - mn)
+             p = tl.exp(s - mn[:, None])
+             p = tl.where(el[None, :], p, 0.0)
+             lsum = lsum * a + tl.sum(p, 1)
+-            acc = acc * a[:, None] + tl.dot(p, uv, input_precision="ieee")
++            acc = acc * a[:, None] + tl.dot(p.to(tl.bfloat16), uv.to(tl.bfloat16))
+             ms = mn
+         # 3. merge with pthfa's output
+         M = tl.maximum(lse, ms)
+@@ -243,6 +242,149 @@ if triton is not None:
+         tl.store(op, res.to(out_ptr.dtype.element_ty), mask=wr[:, None])
+ 
+ 
++if triton is not None:  # KVSHRINK-FAST
++
++    @triton.jit
++    def _summ_part_kernel(q_ptr, Q0, Q1, qsl_ptr, nv_ptr, sl_ptr, hbt_ptr, HBT0, HBTW,
++                          st_ptr, ST0, ST1, ws_ptr, W0, W1, W2, cnt_ptr, CN0, CN1, scale, WIN,
++                          part_ptr, P0, P1, P2, NCB,
++                          BS: tl.constexpr, G: tl.constexpr, MT: tl.constexpr, BB: tl.constexpr, TT: tl.constexpr):
++        r = tl.program_id(0)
++        h = tl.program_id(1)
++        c = tl.program_id(2)
++        nv = tl.load(nv_ptr + r)
++        sl = tl.load(sl_ptr + r)
++        q0 = tl.load(qsl_ptr + r)
++        ql = tl.load(qsl_ptr + r + 1) - q0
++        mrow = tl.arange(0, MT)
++        t = mrow // G
++        g = mrow % G
++        row_ok = (mrow < TT * G) & (t < ql)
++        d = tl.arange(0, 256)
++        sparse = nv < sl
++        nzero = tl.where(sparse, tl.cdiv(tl.maximum(sl - WIN, 0), BS), 0)
++        nel = tl.where(sparse, tl.maximum(sl - WIN, 0) // BS, 0)
++        qp = q_ptr + (q0 + t).to(tl.int64)[:, None] * Q0 + (h * G + g)[:, None] * Q1 + d[None, :]
++        qb = tl.load(qp, mask=row_ok[:, None] & sparse, other=0.0).to(tl.bfloat16)
++        q = qb.to(tl.float32)
++        q2b = (q * q).to(tl.bfloat16)
++        ms = tl.full([MT], -1.0e30, tl.float32)
++        lsum = tl.zeros([MT], dtype=tl.float32)
++        acc = tl.zeros([MT, 256], dtype=tl.float32)
++        bstart = c * NCB
++        bend = tl.minimum(bstart + NCB, nzero)
++        for b0 in range(bstart, bend, BB):
++            b = b0 + tl.arange(0, BB)
++            bin_ = b < bend
++            cp = cnt_ptr + r * CN0 + h * CN1 + b
++            cnt = tl.load(cp, mask=bin_, other=0.0)
++            hasp = bin_ & (cnt > 0.5)  # only blocks with picks carry workspace sums (and need cleaning)
++            wp = ws_ptr + r * W0 + h * W1 + b.to(tl.int64)[:, None] * W2 + d[None, :]
++            pk = tl.load(wp, mask=hasp[:, None], other=0.0)
++            pv = tl.load(wp + 256, mask=hasp[:, None], other=0.0)
++            tl.store(wp, tl.zeros([BB, 256], dtype=tl.float32), mask=hasp[:, None])
++            tl.store(wp + 256, tl.zeros([BB, 256], dtype=tl.float32), mask=hasp[:, None])
++            tl.store(cp, tl.zeros([BB], dtype=tl.float32), mask=hasp)
++            hb = tl.load(hbt_ptr + r * HBT0 + b, mask=bin_ & (b < HBTW), other=-1).to(tl.int64)
++            mcnt = BS - cnt
++            el = (b >= 1) & (b < nel) & (hb >= 0) & (mcnt > 0.5) & bin_
++            sp = st_ptr + hb[:, None] * ST0 + h * ST1 + d[None, :]
++            mk = tl.load(sp, mask=el[:, None], other=0.0).to(tl.float32)
++            mv = tl.load(sp + 256, mask=el[:, None], other=0.0).to(tl.float32)
++            m2 = tl.load(sp + 512, mask=el[:, None], other=0.0).to(tl.float32)
++            inv = 1.0 / tl.maximum(mcnt, 1.0)
++            uk = (BS * mk - pk) * inv[:, None]
++            uv = (BS * mv - pv) * inv[:, None]
++            var = tl.maximum(m2 - mk * mk, 0.0)  # KVSHRINK-FV: full-block variance
++            s = (tl.dot(qb, tl.trans(uk.to(tl.bfloat16))) * scale
++                 + tl.log(tl.maximum(mcnt, 1.0))[None, :]
++                 + 0.5 * scale * scale * tl.dot(q2b, tl.trans(var.to(tl.bfloat16))))
++            s = tl.where(el[None, :], s, -1.0e30)
++            mn = tl.maximum(ms, tl.max(s, 1))
++            a = tl.exp(ms - mn)
++            pr = tl.exp(s - mn[:, None])
++            pr = tl.where(el[None, :], pr, 0.0)
++            lsum = lsum * a + tl.sum(pr, 1)
++            acc = acc * a[:, None] + tl.dot(pr.to(tl.bfloat16), uv.to(tl.bfloat16))
++            ms = mn
++        pb = part_ptr + r * P0 + h * P1 + c * P2 + mrow[:, None] * 258
++        tl.store(pb + d[None, :], acc)
++        tl.store(part_ptr + r * P0 + h * P1 + c * P2 + mrow * 258 + 256, ms)
++        tl.store(part_ptr + r * P0 + h * P1 + c * P2 + mrow * 258 + 257, lsum)
++
++    @triton.jit
++    def _summ_combine_kernel(q_ptr, Q0, Q1, out_ptr, O0, O1, qsl_ptr, nv_ptr, sl_ptr,
++                             stg_ptr, G0, G1, G2, sbt_ptr, SBT0, scale,
++                             part_ptr, P0, P1, P2, NC, lse_ptr, LS0, LS1, NS,
++                             BS: tl.constexpr, G: tl.constexpr, MT: tl.constexpr, BT: tl.constexpr,
++                             TT: tl.constexpr, WSLSE: tl.constexpr):
++        r = tl.program_id(0)
++        h = tl.program_id(1)
++        nv = tl.load(nv_ptr + r)
++        sl = tl.load(sl_ptr + r)
++        q0 = tl.load(qsl_ptr + r)
++        ql = tl.load(qsl_ptr + r + 1) - q0
++        mrow = tl.arange(0, MT)
++        t = mrow // G
++        g = mrow % G
++        row_ok = (mrow < TT * G) & (t < ql)
++        d = tl.arange(0, 256)
++        sparse = nv < sl
++        if WSLSE:  # pthfa's split partials: lse_s = log2-sum-exp2 of the split's scores; empty split = -inf
++            lp = lse_ptr + (q0 + t).to(tl.int64) * LS1 + h * G + g
++            mx = tl.full([MT], -1.0e30, tl.float32)
++            for si in range(0, NS):
++                v = tl.load(lp + si * LS0, mask=row_ok, other=-1.0e30)
++                mx = tl.maximum(mx, tl.where(v > -1.0e30, v, -1.0e30))
++            sm = tl.zeros([MT], dtype=tl.float32)
++            for si in range(0, NS):
++                v = tl.load(lp + si * LS0, mask=row_ok, other=-1.0e30)
++                sm += tl.where(v > -1.0e30, tl.exp2(v - mx), 0.0)
++            lse = 0.6931471805599453 * (mx + tl.log2(tl.maximum(sm, 1e-30)))
++        else:
++            qp = q_ptr + (q0 + t).to(tl.int64)[:, None] * Q0 + (h * G + g)[:, None] * Q1 + d[None, :]
++            qb = tl.load(qp, mask=row_ok[:, None] & sparse, other=0.0).to(tl.bfloat16)
++            m_i = tl.full([MT], -1.0e30, tl.float32)
++            l_i = tl.zeros([MT], dtype=tl.float32)
++            lim = nv - ql + t
++            nvl = tl.where(sparse, nv, 0)
++            for j0 in range(0, nvl, BT):
++                j = j0 + tl.arange(0, BT)
++                jok = j < nvl
++                sblk = tl.load(sbt_ptr + r * SBT0 + j // BS, mask=jok, other=0).to(tl.int64)
++                rowp = stg_ptr + sblk[:, None] * G0 + h * G1 + (j % BS)[:, None] * G2
++                k = tl.load(rowp + d[None, :], mask=jok[:, None], other=0).to(tl.bfloat16)
++                ks = tl.load((rowp + 256).to(tl.pointer_type(tl.float32)), mask=jok[:, None], other=0.0)
++                s = tl.dot(qb, tl.trans(k)) * (tl.trans(ks) * scale)
++                s = tl.where((j[None, :] <= lim[:, None]) & jok[None, :], s, -1.0e30)
++                mn = tl.maximum(m_i, tl.max(s, 1))
++                l_i = l_i * tl.exp(m_i - mn) + tl.sum(tl.exp(s - mn[:, None]), 1)
++                m_i = mn
++            lse = m_i + tl.log(tl.maximum(l_i, 1e-30))
++        ms = tl.full([MT], -1.0e30, tl.float32)
++        lsum = tl.zeros([MT], dtype=tl.float32)
++        acc = tl.zeros([MT, 256], dtype=tl.float32)
++        for c in range(0, NC):
++            pb = part_ptr + r * P0 + h * P1 + c * P2 + mrow * 258
++            mc = tl.load(pb + 256)
++            lc = tl.load(pb + 257)
++            ac = tl.load(pb[:, None] + d[None, :])
++            mn = tl.maximum(ms, mc)
++            a = tl.exp(ms - mn)
++            b = tl.exp(mc - mn)
++            lsum = lsum * a + lc * b
++            acc = acc * a[:, None] + ac * b[:, None]
++            ms = mn
++        M = tl.maximum(lse, ms)
++        wm = tl.exp(lse - M)
++        wsum = lsum * tl.exp(ms - M)
++        op = out_ptr + (q0 + t).to(tl.int64)[:, None] * O0 + (h * G + g)[:, None] * O1 + d[None, :]
++        wr = row_ok & sparse & (lsum > 0)
++        o = tl.load(op, mask=wr[:, None], other=0.0).to(tl.float32)
++        res = (o * wm[:, None] + acc * tl.exp(ms - M)[:, None]) / (wm + wsum)[:, None]
++        tl.store(op, res.to(out_ptr.dtype.element_ty), mask=wr[:, None])
++
++
+ def block_stats(kv, src_ids, stats, dst_ids):
+     """stats[dst_ids[i]] = (mean K, mean V, mean K^2) of kv[src_ids[i]] per head. kv [NB, Hkv, BS, 520] int8,
+     stats [HB, Hkv, 3, 256] fp16."""
+@@ -264,9 +406,18 @@ class SummaryWorkspace:
+     def nbytes(self):
+         return self.ws.numel() * 4 + self.cnt.numel() * 4
+ 
++    def part(self, nreq, hkv, nc, mt):  # KVSHRINK-FAST: per-chunk partials [R, Hkv, NC, MT, 258] fp32
++        need = (nreq, hkv, nc, mt)
++        p = getattr(self, "_part", None)
++        if p is None or p.shape[0] < nreq or p.shape[2] < nc or p.shape[3] < mt:
++            p = torch.empty(self.ws.shape[0], hkv, max(nc, 8), max(mt, 64), 258, dtype=torch.float32,
++                            device=self.ws.device)
++            self._part = p
++        return p[:, :, :nc, :mt]
++
+ 
+ def summ_merge(query, output, qsl, idx, n_valid, seq_lens, st_kv, st_bt, host_bt, stats, wsp: SummaryWorkspace,
+-               scale, ksel, win, qmax=8):
++               scale, ksel, win, qmax=8, lse=None):
+     """Merge one summary row per unpicked eligible block into `output` (decode slice, rows rebased: qsl[0] = 0)."""
+     nreq, C = idx.shape
+     _, HKV, BS, W = st_kv.shape
+@@ -281,12 +432,32 @@ def summ_merge(query, output, qsl, idx, n_valid, seq_lens, st_kv, st_bt, host_bt
+         ws, ws.stride(0), ws.stride(1), ws.stride(2), cnt, cnt.stride(0), cnt.stride(1), ksel,
+         BS=BS, TB=TB, num_warps=4)
+     MT = triton.next_power_of_2(max(16, qmax * G))
++    if os.environ.get("SPARSE_SUMMARY_FAST", "1") == "1":  # KVSHRINK-FAST
++        NC = 8
++        maxb = host_bt.shape[1]
++        NCB = triton.cdiv(triton.cdiv(maxb, NC), 16) * 16
++        NC = triton.cdiv(maxb, NCB)
++        part = wsp.part(nreq, HKV, NC, MT)
++        _summ_part_kernel[(nreq, HKV, NC)](
++            query, query.stride(0), query.stride(1), qsl, n_valid, seq_lens, host_bt, host_bt.stride(0),
++            host_bt.shape[1], stats, stats.stride(0), stats.stride(1), ws, ws.stride(0), ws.stride(1), ws.stride(2),
++            cnt, cnt.stride(0), cnt.stride(1), float(scale), win, part, part.stride(0), part.stride(1),
++            part.stride(2), NCB, BS=BS, G=G, MT=MT, BB=16, TT=MT // G, num_warps=8, num_stages=1)
++        use = lse is not None and lse[1] > 1
++        lt = lse[0] if use else part
++        _summ_combine_kernel[(nreq, HKV)](
++            query, query.stride(0), query.stride(1), output, output.stride(0), output.stride(1), qsl, n_valid,
++            seq_lens, st_kv, st_kv.stride(0), st_kv.stride(1), st_kv.stride(2), st_bt, st_bt.stride(0), float(scale),
++            part, part.stride(0), part.stride(1), part.stride(2), NC, lt, lt.stride(0) if use else 0,
++            lt.stride(1) if use else 0, lse[1] if use else 1,
++            BS=BS, G=G, MT=MT, BT=32, TT=MT // G, WSLSE=use, num_warps=8, num_stages=1)
++        return
+     _summ_merge_kernel[(nreq, HKV, 1)](
+         query, query.stride(0), query.stride(1), output, output.stride(0), output.stride(1), qsl, n_valid, seq_lens,
+         st_kv, st_kv.stride(0), st_kv.stride(1), st_kv.stride(2), st_bt, st_bt.stride(0),
+         host_bt, host_bt.stride(0), host_bt.shape[1], stats, stats.stride(0), stats.stride(1),
+         ws, ws.stride(0), ws.stride(1), ws.stride(2), cnt, cnt.stride(0), cnt.stride(1), float(scale),
+-        win, BS=BS, G=G, MT=MT, BT=32, BB=16, TT=MT // G, num_warps=8)
++        win, BS=BS, G=G, MT=MT, BT=32, BB=16, TT=MT // G, num_warps=8, num_stages=1)
+ 
+ 
+ def local_merge(query, output, qsl, n_valid, seq_lens, kv, cbt, host_bt_drop, stats, wsp: SummaryWorkspace, scale,
+@@ -306,5 +477,7 @@ def local_merge(query, output, qsl, n_valid, seq_lens, kv, cbt, host_bt_drop, st
+         kv, kv.stride(0), kv.stride(1), kv.stride(2), cbt, cbt.stride(0),
+         host_bt_drop, host_bt_drop.stride(0), host_bt_drop.shape[1], stats, stats.stride(0), stats.stride(1),
+         ws, ws.stride(0), ws.stride(1), ws.stride(2), cnt, cnt.stride(0), cnt.stride(1), float(scale),
+-        0, BS=BS, G=G, MT=MT, BT=32, BB=16, TT=TT, CLEAN=False, num_warps=8)
++        0, BS=BS, G=G, MT=MT, BT=32, BB=16, TT=TT, CLEAN=False, num_warps=8, num_stages=1)
+ # KVSHRINK-LOCAL
++# KVSHRINK-FAST
++# KVSHRINK-FV
+diff --git a/sparsekv/tier.py b/sparsekv/tier.py
+index cd8c84e..472b28a 100644
+--- a/sparsekv/tier.py
++++ b/sparsekv/tier.py
+@@ -103,6 +103,10 @@ class HostKVMirror:
+     def __init__(self, num_layers: int, num_host_blocks: int, hkv: int, bs: int, w: int, device="cuda",
+                  use_uva: bool = True):
+         self.L, self.HB, self.hkv, self.bs, self.w = num_layers, num_host_blocks, hkv, bs, w
++        if isinstance(w, (list, tuple)):  # KVSHRINK-PERLAYER: one pinned tensor per layer, own row width
++            self.host = [alloc_pinned((num_host_blocks, hkv, bs, int(wl)), torch.int8) for wl in w]
++            self.dev = [uva_view(h) for h in self.host] if use_uva else None
++            return
+         self.host = alloc_pinned((num_layers, num_host_blocks, hkv, bs, w), torch.int8)
+         self.dev = uva_view(self.host) if use_uva else None  # CUDA view, same shape
+         self.free = list(range(num_host_blocks - 1, -1, -1))
+@@ -110,6 +114,8 @@ class HostKVMirror:
+ 
+     @property
+     def nbytes(self) -> int:
++        if isinstance(self.host, list):
++            return sum(h.numel() for h in self.host)
+         return self.host.numel()
+ 
+     def alloc(self, n: int) -> list[int]:
+@@ -131,7 +137,7 @@ class HostKVMirror:
+         s.wait_stream(cur)
+         with torch.cuda.stream(s):
+             for gb, hb in zip(gpu_blocks, host_blocks):
+-                self.host[layer, int(hb)].copy_(kv[int(gb)], non_blocking=True)
++                self.host[layer][int(hb)].copy_(kv[int(gb)], non_blocking=True)
+ 
+     def mirror_all_layers(self, kvs, gpu_blocks, host_blocks, stream=None) -> torch.cuda.Event:
+         for l, kv in enumerate(kvs):
+@@ -142,7 +148,8 @@ class HostKVMirror:
+ 
+     def close(self):
+         self.dev = None
+-        free_pinned(self.host)
++        for h in (self.host if isinstance(self.host, list) else [self.host]):
++            free_pinned(h)
+ 
+ 
+ # ----------------------------------------------------------------------------------------------------------------
+@@ -473,14 +480,25 @@ def gather_rows_tiered(kv, gpu_bt, host_dev, host_bt, idx, n_valid, staging_kv,
+         BS=BS, BLOCK=block, BLOCK2=block2, num_warps=8,
+     )
+     W4 = W // 4
+-    host4 = host_dev.shape[-1] == W4H
++    host4 = host_dev.shape[-1] != W  # KVSHRINK-CODEC: any non-int8 host row (stock 272 B or the codec)
+     if host4:
+         hk = hl.kv
+-        _tier_fill4_kernel[(nreq, triton.cdiv(C, tpp))](
+-            n_valid, req_slot, scratch.code, scratch.src, scratch.rank, scratch.victim,
+-            host_dev, host_dev.stride(0), host_dev.stride(1), host_dev.stride(2), hk, staging_kv,
+-            staging_kv.stride(0), staging_kv.stride(1), staging_kv.stride(2), staging_bt,
+-            C, staging_bt.stride(0), hot.H, hot.kv_slots, HKV=HKV, BS=BS, W=W, TPP=tpp, num_warps=4)
++        cx = getattr(host_dev, "_kvs_codec", None) or host_codec()
++        if cx is None:
++            assert host_dev.shape[-1] == W4H
++            _tier_fill4_kernel[(nreq, triton.cdiv(C, tpp))](
++                n_valid, req_slot, scratch.code, scratch.src, scratch.rank, scratch.victim,
++                host_dev, host_dev.stride(0), host_dev.stride(1), host_dev.stride(2), hk, staging_kv,
++                staging_kv.stride(0), staging_kv.stride(1), staging_kv.stride(2), staging_bt,
++                C, staging_bt.stride(0), hot.H, hot.kv_slots, HKV=HKV, BS=BS, W=W, TPP=tpp, num_warps=4)
++        else:
++            assert host_dev.shape[-1] == cx[4]
++            _tier_fillx_kernel[(nreq, triton.cdiv(C, tpp))](
++                n_valid, req_slot, scratch.code, scratch.src, scratch.rank, scratch.victim,
++                host_dev, host_dev.stride(0), host_dev.stride(1), host_dev.stride(2), hk, staging_kv,
++                staging_kv.stride(0), staging_kv.stride(1), staging_kv.stride(2), staging_bt,
++                C, staging_bt.stride(0), hot.H, hot.kv_slots, HKV=HKV, BS=BS, W=W, TPP=tpp,
++                BK=cx[0], BV=cx[1], G=cx[2], KH=cx[3], ROT=cx[5], num_warps=4)
+     kv4, ho4, st4 = kv.view(torch.int32), host_dev.view(torch.int32), staging_kv.view(torch.int32)
+     for t in (kv4, ho4, st4):
+         assert t.stride(3) == 1, "token-head rows must be contiguous"
+@@ -585,6 +603,67 @@ def copy_blocks(dst, dst_ids, src, src_ids, tb: int = 32):
+ # q8' = rint(q4 * s_g / s8')), so the attention kernels and the GPU cache layout are unchanged.
+ # ----------------------------------------------------------------------------------------------------------------
+ W4H = 272
++# KVSHRINK-CODEC ---------------------------------------------------------------------------------------------------
++import os as _os
++import re as _re
++
++
++def host_codec():
++    """(bk, bv, g, KH, WH) of SPARSE_TIER_HOST_CODEC=k<bk>v<bv>g<g>, or None (stock int4 host rows)."""
++    c = _os.environ.get("SPARSE_TIER_HOST_CODEC", "").strip()
++    if not c:
++        return None
++    m = _re.fullmatch(r"k([234])v([234])g(32|64|128)(r?)", c)  # KVSHRINK-ROT: trailing r = Hadamard rotation
++    if not m:
++        raise ValueError(f"SPARSE_TIER_HOST_CODEC={c} (expected k<2|3|4>v<2|3|4>g<32|64|128>[r])")
++    bk, bv, g = int(m.group(1)), int(m.group(2)), int(m.group(3))
++    ng = 256 // g
++    kh = 32 * bk + 4 * ng
++    vh = 32 * bv + 4 * ng
++    return bk, bv, g, kh, kh + vh, m.group(4) == "r"
++
++
++def host_codec_overrides() -> dict:
++    """KVSHRINK-PERLAYER: {model layer id: codec tuple} from SPARSE_TIER_HOST_CODEC_LAYERS="63:k3v3g128r,..."."""
++    out = {}
++    spec = _os.environ.get("SPARSE_TIER_HOST_CODEC_LAYERS", "").strip()
++    if not spec:
++        return out
++    base = _os.environ.get("SPARSE_TIER_HOST_CODEC")
++    try:
++        for item in spec.split(","):
++            lid, c = item.split(":")
++            _os.environ["SPARSE_TIER_HOST_CODEC"] = c.strip()
++            out[int(lid)] = host_codec()
++    finally:
++        if base is None:
++            _os.environ.pop("SPARSE_TIER_HOST_CODEC", None)
++        else:
++            _os.environ["SPARSE_TIER_HOST_CODEC"] = base
++    return out
++
++
++def host_codec_layer(lid):
++    """Codec tuple of one model layer (override, else the global codec, else None = stock int4)."""
++    o = host_codec_overrides()
++    return o[lid] if lid in o else host_codec()
++
++
++def host_widths(layer_ids, w: int = 520) -> list:
++    """Host row bytes per token-head of each sparse layer (8-bit tier: w)."""
++    if host_bits() == 8:
++        return [w for _ in layer_ids]
++    out = []
++    for lid in layer_ids:
++        c = host_codec_layer(lid)
++        out.append(W4H if c is None else c[4])
++    return out
++
++
++def host_w() -> int:
++    """Host bytes per token-head row in the 4-bit-family host tier (272 stock, codec width otherwise)."""
++    c = host_codec()
++    return W4H if c is None else c[4]
+ 
+ 
+ def host_bits() -> int:
+@@ -597,7 +676,7 @@ def host_bits() -> int:
+ 
+ def host_row_width(w: int) -> int:
+     """Host bytes per token-head row for a GPU row of w bytes (520 for D=256)."""
+-    return w if host_bits() == 8 else W4H
++    return w if host_bits() == 8 else host_w()
+ 
+ 
+ def quant_rows4_ref(rows: torch.Tensor) -> torch.Tensor:
+@@ -706,6 +785,157 @@ if triton is not None:
+         _dq4_half(src, dst, m, TB)
+         _dq4_half(src + 136, dst + 260, m, TB)
+ 
++    @triton.jit
++    def _had256(x, R: tl.constexpr):
++        # KVSHRINK-ROT: [R, 256] -> H256 x / 16 per row, H256 = H16 (x) H16 (row index a*16+b), entries (-1)^popc(i&j)
++        a = tl.arange(0, 16)
++        b = a[:, None] & a[None, :]
++        pc = (b & 1) + ((b >> 1) & 1) + ((b >> 2) & 1) + ((b >> 3) & 1)
++        H = 1.0 - 2.0 * (pc & 1).to(tl.float32)
++        x3 = tl.reshape(x, [R, 16, 16])
++        t1 = tl.sum(x3[:, :, None, :] * H[None, None, :, :], 3)
++        t2 = tl.sum(H[None, :, :, None] * t1[:, None, :, :], 2)
++        return tl.reshape(t2, [R, 256]) * 0.0625
++
++    @triton.jit
++    def _rot_sign():
++        i = tl.arange(0, 256)
++        return 1.0 - 2.0 * (((i * 37 + 11) >> 3) & 1).to(tl.float32)
++
++    @triton.jit
++    def _qx_half(src, dst, m, TB: tl.constexpr, BITS: tl.constexpr, G: tl.constexpr, ROT: tl.constexpr = False):
++        # KVSHRINK-CODEC: src [TB,1] base of a 260 B pthfa half (256 int8 + fp32 scale) -> dst codes + fp16 params
++        NG: tl.constexpr = 256 // G
++        CB: tl.constexpr = 32 * BITS
++        NL: tl.constexpr = (1 << BITS) - 1
++        d = tl.arange(0, 256)[None, :]
++        x = tl.load(src + d, mask=m, other=0).to(tl.float32)
++        s = tl.load((src + 256).to(tl.pointer_type(tl.float32)), mask=m, other=0.0)
++        x = x * s
++        if ROT:
++            x = _had256(x * _rot_sign()[None, :], TB)
++        x3 = tl.reshape(x, [TB, NG, G])
++        lo = tl.min(x3, 2)
++        hi = tl.max(x3, 2)
++        sc16 = tl.maximum((hi - lo) / NL, 1e-8).to(tl.float16)
++        lo16 = lo.to(tl.float16)
++        scf = sc16.to(tl.float32)
++        lof = lo16.to(tl.float32)
++        c = libdevice.rint((x3 - lof[:, :, None]) / scf[:, :, None])
++        c = tl.minimum(tl.maximum(c, 0.0), NL * 1.0).to(tl.int32)
++        c = tl.reshape(c, [TB, 256])
++        sh4 = (tl.arange(0, 4) * 2)[None, :, None]
++        j64 = tl.arange(0, 64)[None, :]
++        pa = tl.sum(tl.reshape(c & 3, [TB, 4, 64]) << sh4, 1)
++        pa = tl.where(pa > 127, pa - 256, pa)
++        tl.store(dst + j64, pa.to(tl.int8), mask=m)
++        if BITS == 3:
++            sh8 = tl.arange(0, 8)[None, :, None]
++            j32 = tl.arange(0, 32)[None, :]
++            pb = tl.sum(tl.reshape((c >> 2) & 1, [TB, 8, 32]) << sh8, 1)
++            pb = tl.where(pb > 127, pb - 256, pb)
++            tl.store(dst + 64 + j32, pb.to(tl.int8), mask=m)
++        if BITS == 4:
++            pc = tl.sum(tl.reshape((c >> 2) & 3, [TB, 4, 64]) << sh4, 1)
++            pc = tl.where(pc > 127, pc - 256, pc)
++            tl.store(dst + 64 + j64, pc.to(tl.int8), mask=m)
++        g = tl.arange(0, NG)[None, :]
++        sp = (dst + CB).to(tl.pointer_type(tl.float16))
++        tl.store(sp + g, sc16, mask=m)
++        tl.store(sp + NG + g, lo16, mask=m)
++
++    @triton.jit
++    def _dqx_half(src, dst, m, R: tl.constexpr, BITS: tl.constexpr, G: tl.constexpr, ROT: tl.constexpr = False):
++        # KVSHRINK-CODEC inverse: src [R,1] base of a codec half, dst [R,1] base of a 260 B pthfa half row
++        NG: tl.constexpr = 256 // G
++        CB: tl.constexpr = 32 * BITS
++        j64 = tl.arange(0, 64)[None, :]
++        sh4 = (tl.arange(0, 4) * 2)[None, :, None]
++        pa = tl.load(src + j64, mask=m, other=0).to(tl.int32) & 255
++        c = tl.reshape((pa[:, None, :] >> sh4) & 3, [R, 256])
++        if BITS == 3:
++            j32 = tl.arange(0, 32)[None, :]
++            sh8 = tl.arange(0, 8)[None, :, None]
++            pb = tl.load(src + 64 + j32, mask=m, other=0).to(tl.int32) & 255
++            c = c + tl.reshape((pb[:, None, :] >> sh8) & 1, [R, 256]) * 4
++        if BITS == 4:
++            pc = tl.load(src + 64 + j64, mask=m, other=0).to(tl.int32) & 255
++            c = c + tl.reshape((pc[:, None, :] >> sh4) & 3, [R, 256]) * 4
++        g = tl.arange(0, NG)[None, :]
++        sp = (src + CB).to(tl.pointer_type(tl.float16))
++        sc = tl.load(sp + g, mask=m, other=0.0).to(tl.float32)
++        lo = tl.load(sp + NG + g, mask=m, other=0.0).to(tl.float32)
++        x = tl.reshape(tl.reshape(c.to(tl.float32), [R, NG, G]) * sc[:, :, None] + lo[:, :, None], [R, 256])
++        if ROT:
++            x = _had256(x, R) * _rot_sign()[None, :]
++        amax = tl.max(tl.abs(x), 1)
++        s8 = tl.where(amax > 0, amax / 127.0, 1.0)
++        q8 = tl.minimum(tl.maximum(libdevice.rint(x / s8[:, None]), -127.0), 127.0).to(tl.int8)
++        d = tl.arange(0, 256)[None, :]
++        tl.store(dst + d, q8, mask=m)
++        tl.store((dst + 256).to(tl.pointer_type(tl.float32)), s8[:, None], mask=m)
++
++    @triton.jit
++    def _quantx_blocks_kernel(src_ptr, S0, S1, S2, src_ids_ptr, dst_ptr, D0, D1, D2, dst_ids_ptr,
++                              BS: tl.constexpr, TB: tl.constexpr, BK: tl.constexpr, BV: tl.constexpr,
++                              G: tl.constexpr, KH: tl.constexpr, ROT: tl.constexpr = False):
++        i = tl.program_id(0)
++        h = tl.program_id(1)
++        t = tl.program_id(2) * TB + tl.arange(0, TB)[:, None]
++        m = t < BS
++        sb = tl.load(src_ids_ptr + i).to(tl.int64)
++        db = tl.load(dst_ids_ptr + i).to(tl.int64)
++        src = src_ptr + sb * S0 + h * S1 + t * S2
++        dst = dst_ptr + db * D0 + h * D1 + t * D2
++        _qx_half(src, dst, m, TB, BK, G, ROT)
++        _qx_half(src + 260, dst + KH, m, TB, BV, G, ROT)
++
++    @triton.jit
++    def _dequantx_blocks_kernel(src_ptr, S0, S1, S2, src_ids_ptr, dst_ptr, D0, D1, D2, dst_ids_ptr,
++                                BS: tl.constexpr, TB: tl.constexpr, BK: tl.constexpr, BV: tl.constexpr,
++                                G: tl.constexpr, KH: tl.constexpr, ROT: tl.constexpr = False):
++        i = tl.program_id(0)
++        h = tl.program_id(1)
++        t = tl.program_id(2) * TB + tl.arange(0, TB)[:, None]
++        m = t < BS
++        sb = tl.load(src_ids_ptr + i).to(tl.int64)
++        db = tl.load(dst_ids_ptr + i).to(tl.int64)
++        src = src_ptr + sb * S0 + h * S1 + t * S2
++        dst = dst_ptr + db * D0 + h * D1 + t * D2
++        _dqx_half(src, dst, m, TB, BK, G, ROT)
++        _dqx_half(src + KH, dst + 260, m, TB, BV, G, ROT)
++
++    @triton.jit
++    def _tier_fillx_kernel(nvalid_ptr, slot_ptr, code_ptr, src_ptr, rank_ptr, victim_ptr,
++                           host_ptr, HO_SB, HO_SH, HO_ST, hot_ptr, stg_ptr, ST_SB, ST_SH, ST_ST, sbt_ptr,
++                           C, NBS, H, KVS, HKV: tl.constexpr, BS: tl.constexpr, W: tl.constexpr, TPP: tl.constexpr,
++                           BK: tl.constexpr, BV: tl.constexpr, G: tl.constexpr, KH: tl.constexpr,
++                           ROT: tl.constexpr = False):
++        # KVSHRINK-CODEC copy of _tier_fill4_kernel with the codec dequant
++        r = tl.program_id(0)
++        j0 = tl.program_id(1) * TPP
++        s = tl.load(slot_ptr + r).to(tl.int64)
++        n = tl.load(nvalid_ptr + r)
++        h = tl.arange(0, HKV)[:, None]
++        m = h >= 0
++        for jj in range(TPP):
++            j = j0 + jj
++            if j < n:
++                code = tl.load(code_ptr + r * C + j).to(tl.int32)
++                if code == 3:
++                    sv = tl.load(src_ptr + r * C + j)
++                    sblk = sv // BS
++                    soff = sv - sblk * BS
++                    src = host_ptr + sblk * HO_SB + h * HO_SH + soff * HO_ST
++                    if s < KVS:
++                        v = tl.load(victim_ptr + r * C + tl.load(rank_ptr + r * C + j)).to(tl.int64)
++                        dst = hot_ptr + (s * H + v) * (HKV * W) + h * W
++                    else:
++                        dblk = tl.load(sbt_ptr + r * NBS + j // BS).to(tl.int64)
++                        dst = stg_ptr + dblk * ST_SB + h * ST_SH + (j % BS) * ST_ST
++                    _dqx_half(src, dst, m, HKV, BK, G, ROT)
++                    _dqx_half(src + KH, dst + 260, m, HKV, BV, G, ROT)
++
+     @triton.jit
+     def _tier_fill4_kernel(nvalid_ptr, slot_ptr, code_ptr, src_ptr, rank_ptr, victim_ptr,
+                            host_ptr, HO_SB, HO_SH, HO_ST, hot_ptr, stg_ptr, ST_SB, ST_SH, ST_ST, sbt_ptr,
+@@ -743,6 +973,15 @@ def quant_blocks_to_host4(src_kv, src_ids, host4, dst_ids, tb: int = 16):
+     if n == 0:
+         return
+     _, HKV, BS, W = src_kv.shape
++    cx = getattr(host4, "_kvs_codec", None) or host_codec()  # KVSHRINK-CODEC (+ per-layer)
++    if cx is not None:
++        assert W == 520 and host4.shape[-1] == cx[4] and src_kv.stride(3) == 1 and host4.stride(3) == 1
++        tb = 4 if cx[5] else tb
++        _quantx_blocks_kernel[(n, HKV, triton.cdiv(BS, tb))](
++            src_kv, src_kv.stride(0), src_kv.stride(1), src_kv.stride(2), src_ids,
++            host4, host4.stride(0), host4.stride(1), host4.stride(2), dst_ids, BS=BS, TB=tb,
++            BK=cx[0], BV=cx[1], G=cx[2], KH=cx[3], ROT=cx[5], num_warps=4)
++        return
+     assert W == 520 and host4.shape[-1] == W4H and src_kv.stride(3) == 1 and host4.stride(3) == 1
+     _quant4_blocks_kernel[(n, HKV, triton.cdiv(BS, tb))](
+         src_kv, src_kv.stride(0), src_kv.stride(1), src_kv.stride(2), src_ids,
+@@ -755,7 +994,94 @@ def copy_blocks_from_host4(dst, dst_ids, host4, src_ids, tb: int = 16):
+     if n == 0:
+         return
+     _, HKV, BS, W = dst.shape
++    cx = getattr(host4, "_kvs_codec", None) or host_codec()  # KVSHRINK-CODEC (+ per-layer)
++    if cx is not None:
++        assert W == 520 and host4.shape[-1] == cx[4] and dst.stride(3) == 1 and host4.stride(3) == 1
++        tb = 4 if cx[5] else tb
++        _dequantx_blocks_kernel[(n, HKV, triton.cdiv(BS, tb))](
++            host4, host4.stride(0), host4.stride(1), host4.stride(2), src_ids,
++            dst, dst.stride(0), dst.stride(1), dst.stride(2), dst_ids, BS=BS, TB=tb,
++            BK=cx[0], BV=cx[1], G=cx[2], KH=cx[3], ROT=cx[5], num_warps=4)
++        return
+     assert W == 520 and host4.shape[-1] == W4H and dst.stride(3) == 1 and host4.stride(3) == 1
+     _dequant4_blocks_kernel[(n, HKV, triton.cdiv(BS, tb))](
+         host4, host4.stride(0), host4.stride(1), host4.stride(2), src_ids,
+         dst, dst.stride(0), dst.stride(1), dst.stride(2), dst_ids, BS=BS, TB=tb, num_warps=4)
++
++
++# KVSHRINK-CODEC torch references (CPU/GPU tests) ---------------------------------------------------------------
++def _rot_ref():
++    i = torch.arange(256)
++    sg = 1.0 - 2.0 * (((i * 37 + 11) >> 3) & 1).float()
++    a = torch.arange(256)
++    b = a[:, None] & a[None, :]
++    pc = torch.zeros_like(b)
++    for k in range(8):
++        pc += (b >> k) & 1
++    H = 1.0 - 2.0 * (pc & 1).float()
++    return sg, H / 16.0
++
++
++def _qx_half_ref(half, bits, g, rot=False):
++    v = half[..., :256].to(torch.float32)
++    sc8 = half[..., 256:260].contiguous().view(torch.float32)
++    x = v * sc8
++    if rot:
++        sg, H = _rot_ref()
++        x = (x * sg.to(x.device)) @ H.to(x.device)
++    ng = 256 // g
++    x3 = x.view(*x.shape[:-1], ng, g)
++    lo, hi = x3.amin(-1), x3.amax(-1)
++    nl = (1 << bits) - 1
++    sc16 = ((hi - lo) / nl).clamp_min(1e-8).to(torch.float16)
++    lo16 = lo.to(torch.float16)
++    c = torch.round((x3 - lo16.float()[..., None]) / sc16.float()[..., None]).clamp(0, nl).to(torch.int32)
++    c = c.view(*x.shape[:-1], 256)
++    out = []
++    a = (c & 3).view(*c.shape[:-1], 4, 64)
++    out.append(sum(a[..., i, :] << (2 * i) for i in range(4)))
++    if bits == 3:
++        b = ((c >> 2) & 1).view(*c.shape[:-1], 8, 32)
++        out.append(sum(b[..., i, :] << i for i in range(8)))
++    if bits == 4:
++        b = ((c >> 2) & 3).view(*c.shape[:-1], 4, 64)
++        out.append(sum(b[..., i, :] << (2 * i) for i in range(4)))
++    codes = torch.cat(out, -1)
++    codes = torch.where(codes > 127, codes - 256, codes).to(torch.int8)
++    par = torch.cat([sc16, lo16], -1).contiguous().view(torch.int8)
++    return torch.cat([codes, par], -1)
++
++
++def quant_rowsx_ref(rows):
++    bk, bv, g, kh, wh, rot = host_codec()
++    return torch.cat([_qx_half_ref(rows[..., :260], bk, g, rot), _qx_half_ref(rows[..., 260:], bv, g, rot)], -1)
++
++
++def _dqx_half_ref(h, bits, g, rot=False):
++    ng = 256 // g
++    cb = 32 * bits
++    a = h[..., :64].to(torch.int32) & 255
++    c = torch.cat([(a >> (2 * i)) & 3 for i in range(4)], -1)
++    if bits == 3:
++        b = h[..., 64:96].to(torch.int32) & 255
++        c = c + torch.cat([(b >> i) & 1 for i in range(8)], -1) * 4
++    if bits == 4:
++        b = h[..., 64:128].to(torch.int32) & 255
++        c = c + torch.cat([(b >> (2 * i)) & 3 for i in range(4)], -1) * 4
++    par = h[..., cb:cb + 4 * ng].contiguous().view(torch.float16).float()
++    sc, lo = par[..., :ng], par[..., ng:]
++    x = (c.float().view(*c.shape[:-1], ng, g) * sc[..., None] + lo[..., None]).view(*c.shape)
++    if rot:
++        sg, H = _rot_ref()
++        x = (x @ H.to(x.device)) * sg.to(x.device)
++    amax = x.abs().amax(-1)
++    s8 = torch.where(amax > 0, amax / 127.0, torch.ones_like(amax))
++    q8 = torch.round(x / s8[..., None]).clamp(-127, 127).to(torch.int8)
++    return torch.cat([q8, s8.to(torch.float32)[..., None].contiguous().view(torch.int8)], -1)
++
++
++def dequant_rowsx_ref(h):
++    bk, bv, g, kh, wh, rot = host_codec()
++    return torch.cat([_dqx_half_ref(h[..., :kh], bk, g, rot), _dqx_half_ref(h[..., kh:], bv, g, rot)], -1)
++# KVSHRINK-ROT
++# KVSHRINK-PERLAYER
+diff --git a/sparsekv/tier_connector.py b/sparsekv/tier_connector.py
+index aa64792..929aeef 100644
+--- a/sparsekv/tier_connector.py
++++ b/sparsekv/tier_connector.py
+@@ -35,6 +35,12 @@ import torch
+ from sparsekv import disk_tier
+ from sparsekv.tier import (HostKVMirror, HotBuffer, TierScratch, alloc_pinned, copy_blocks, copy_blocks_from_host4,
+                            gather_rows_tiered, host_row_width, quant_blocks_to_host4)
++from sparsekv.tier import host_codec_layer, host_codec_overrides, host_widths  # KVSHRINK-PERLAYER
++from sparsekv import summary as _summ  # KVSHRINK-SUMMARY
++
++
++def summary_enabled() -> bool:
++    return (os.environ.get("SPARSE_SUMMARY", "0") == "1" and os.environ.get("SPARSE_TIER_SPILL", "0") == "1")
+ 
+ try:
+     from vllm.v1.core.kv_cache_utils import get_block_hash, make_block_hash_with_group_id
+@@ -64,8 +70,8 @@ def tier_dims(vllm_config, bs: int, C: int, spill: bool) -> dict:
+     if spill:
+         # same rule as host_pool_blocks (SPARSE_TIER_HOST_GB / _HOST_TOKENS / default capped at _HOST_GB_CAP)
+         mc, pc = vllm_config.model_config, vllm_config.parallel_config
+-        block_bytes = (int(mc.get_num_kv_heads(pc)) * bs * host_row_width(2 * (int(mc.get_head_size()) + 4))
+-                       * len(sparse_layer_ids()))
++        block_bytes = (int(mc.get_num_kv_heads(pc)) * bs
++                       * sum(host_widths(sparse_layer_ids(), 2 * (int(mc.get_head_size()) + 4))))
+         HB = host_pool_blocks(max_len, max_reqs, bs, block_bytes, check_ram=False)
+     return {"max_reqs": max_reqs, "max_len": max_len, "maxblk": maxblk, "H": H, "HB": HB}
+ 
+@@ -85,9 +91,13 @@ def gpu_extra_bytes(vllm_config, nlayers: int, hkv: int, w: int, r: int, bs: int
+         out["tier_prefill_staging"] = (d["maxblk"] + 1) * hkv * bs * w
+         # S4: suffix staging lives in the prefill staging cache (sparse suffixes run before dense chunks per layer)
+         out["tier_prefill_staging"] = max(d["maxblk"] + 1, suffix_staging_blocks(C, bs)) * hkv * bs * w
++        if summary_enabled():  # KVSHRINK-SUMMARY: per-host-block stats (fp16) + per-step pick workspace (fp32)
++            nloc = max(0, 16 - nlayers)  # KVSHRINK-LOCAL: local layers (16 attention layers - basis layers)
++            out["tier_summary"] = ((nlayers + nloc) * d["HB"] * hkv * 3 * 256 * 2
++                                   + (d["max_reqs"] + 1) * hkv * d["maxblk"] * (3 * 256 + 1) * 4)
+         if s5_landing_enabled():
+             # S5: int4 landing buffer for the copy-engine prefetch of the next sparse layer's host blocks
+-            out["tier_s5_landing"] = (d["maxblk"] + 1) * hkv * bs * 272
++            out["tier_s5_landing"] = (d["maxblk"] + 1) * hkv * bs * host_row_width(520)  # KVSHRINK-CODEC
+     return out
+ 
+ 
+@@ -160,7 +170,7 @@ def suffix_staging_blocks(C: int, bs: int, cfg: dict | None = None) -> int:
+ 
+ def sketch_row_bytes(r: int) -> int:
+     """Sketch bytes per token and KV head; mirrors pth_flash_attn.sparse_kv.sketch_row_bytes (SPARSE_SKETCH_BITS)."""
+-    return (r if int(os.environ.get("SPARSE_SKETCH_BITS", "8")) == 8 else r // 2) + 2
++    return {8: r, 4: r // 2, 2: r // 4}[int(os.environ.get("SPARSE_SKETCH_BITS", "8"))] + 2
+ 
+ 
+ def _log(msg, *a):
+@@ -229,14 +239,35 @@ class TierRuntime:
+         self.dev = dev
+         self.WH = host_row_width(W)  # S4: 272 with SPARSE_TIER_HOST_BITS=4 (int4 host tier), else W
+         self.host4 = self.WH != W
++        self.WHL = host_widths(basis_layers, W)  # KVSHRINK-PERLAYER: per-layer host row widths
+         if self.spill:
+-            self.HB = host_pool_blocks(self.max_len, self.max_reqs, BS, HKV * BS * self.WH * L)
++            self.HB = host_pool_blocks(self.max_len, self.max_reqs, BS, HKV * BS * sum(self.WHL))
+             assert self.HB == dims["HB"], (self.HB, dims["HB"])  # the G-1 reserve was sized from dims
+         else:
+             assert not self.host4, "SPARSE_TIER_HOST_BITS=4 needs SPARSE_TIER_SPILL=1"
+             self.HB = NB
+-        self.mirror = HostKVMirror(L, self.HB, HKV, BS, self.WH, device=dev)
++        if host_codec_overrides():
++            assert not s5_landing_enabled(), "SPARSE_TIER_HOST_CODEC_LAYERS: S5 landing buffer not supported"
++            self.mirror = HostKVMirror(L, self.HB, HKV, BS, list(self.WHL), device=dev)
++            for l, lid in enumerate(basis_layers):
++                self.mirror.dev[l]._kvs_codec = host_codec_layer(lid)
++            _log("tier: per-layer host codec: %s", {lid: w for lid, w in zip(basis_layers, self.WHL)})
++        else:
++            self.mirror = HostKVMirror(L, self.HB, HKV, BS, self.WH, device=dev)
+         self.host_free = list(range(self.HB - 1, -1, -1))
++        self.summ_on = self.spill and summary_enabled()
++        if self.summ_on:  # KVSHRINK-SUMMARY
++            self.summ_stats = torch.zeros(L, self.HB, HKV, 3, 256, dtype=torch.float16, device=dev)
++            self.summ_ws = _summ.SummaryWorkspace(self.max_reqs, HKV, maxblk, dev)
++            # KVSHRINK-LOCAL: model attention layers of the sparse group that are not in the basis
++            self.local_names = sorted(n for n in self.window_layers if "mtp" not in n and _LAYER_RE.search(n))
++            self.local_index = {n: i for i, n in enumerate(self.local_names)}
++            self.local_kv = [kv_caches[n] for n in self.local_names]
++            self.summ_local = (torch.zeros(len(self.local_names), self.HB, HKV, 3, 256, dtype=torch.float16,
++                                           device=dev) if self.local_names else None)
++            _log("tier: local layers with summary rows: %s", self.local_names)
++            _log("tier: summary rows ON: stats %.0f MB, workspace %.0f MB", self.summ_stats.numel() * 2 / 1e6,
++                 self.summ_ws.nbytes / 1e6)
+         nslots = self.max_reqs + 1  # slot max_reqs = dummy for CUDA-graph padding rows
+         self.hot = HotBuffer(L, nslots, H, HKV, W, max_ctx=maxblk * BS, device=dev, kv_slots=self.max_reqs)
+         self.scratch = TierScratch(self.max_reqs + 8, self.C, dev)
+@@ -461,6 +492,14 @@ class TierRuntime:
+             if self.layers_group(l) != g:
+                 continue
+             kv = self.kv_by_slot[l]
++            if self.summ_on:  # KVSHRINK-SUMMARY: block stats from the int8 rows before they leave the card
++                if ids4 is None:
++                    dv = self.h2d(list(gids) + list(hids), torch.int32)
++                    ids4 = (dv[:len(gids)], dv[len(gids):])
++                _summ.block_stats(kv, ids4[0], self.summ_stats[l], ids4[1])
++                if l == 0 and self.summ_local is not None:  # KVSHRINK-LOCAL: once per copy, same block ids
++                    for li, lkv in enumerate(self.local_kv):
++                        _summ.block_stats(lkv, ids4[0], self.summ_local[li], ids4[1])
+             if self.host4:  # quantise on the GPU and write straight into pinned host memory (UVA)
+                 if ids4 is None:
+                     dv = self.h2d(list(gids) + list(hids), torch.int32)
+@@ -468,7 +507,7 @@ class TierRuntime:
+                 quant_blocks_to_host4(kv, ids4[0], self.mirror.dev[l], ids4[1])
+             else:
+                 for gb, hb in zip(gids, hids):
+-                    self.mirror.host[l, hb].copy_(kv[gb], non_blocking=True)
++                    self.mirror.host[l][hb].copy_(kv[gb], non_blocking=True)
+             if self.spill and l in self.sketch:
+                 q8, sc = self.sketch[l]
+                 if rows is None:  # same rows for every layer: one upload
+@@ -629,6 +668,11 @@ class TierRuntime:
+     def disk_layout(self) -> dict:
+         sk = self.sketch.get(0)
+         lay = {"L": self.L, "HKV": int(self.mirror.hkv), "BS": self.BS, "WH": self.WH, "host4": self.host4,
++               # KVSHRINK-SHELF: host codec, per-layer widths and summary stats change the on-disk block format
++               "kvs_codec": os.environ.get("SPARSE_TIER_HOST_CODEC", ""),
++               "kvs_codec_layers": os.environ.get("SPARSE_TIER_HOST_CODEC_LAYERS", ""),
++               "kvs_whl": list(getattr(self, "WHL", [])), "kvs_summary": bool(getattr(self, "summ_on", False)),
++               "kvs_local": list(getattr(self, "local_names", [])) if getattr(self, "summ_on", False) else [],
+                "sketch": None if sk is None else [list(sk[0].shape[1:]), str(sk[0].dtype), list(sk[1].shape[1:]),
+                                                   str(sk[1].dtype)],
+                "mamba_item_names": self.mamba_item_names,
+@@ -636,7 +680,7 @@ class TierRuntime:
+         return lay
+ 
+     def block_kv_parts(self, hb: int) -> list[torch.Tensor]:
+-        return [self.mirror.host[l, hb] for l in range(self.L)]
++        return [self.mirror.host[l][hb] for l in range(self.L)]  # KVSHRINK-SHELF: per-layer host tensors ok
+ 
+     def sketch_rows_view(self, l: int, hb: int):
+         q8, sc = self.sketch[l]
+@@ -650,8 +694,18 @@ class TierRuntime:
+             for l in range(self.L):
+                 q, s_ = self.sketch_rows_view(l, hb)
+                 out += [q.to("cpu"), s_.to("cpu")]
++            out += [t.to("cpu") for t in self._summ_views(hb)]  # KVSHRINK-SHELF
+         return out
+ 
++    def _summ_views(self, hb: int) -> list:
++        """KVSHRINK-SHELF: summary stats rows of host block hb (sparse layers, then local layers); [] when off."""
++        if not getattr(self, "summ_on", False):
++            return []
++        v = [self.summ_stats[l, hb] for l in range(self.L)]
++        if self.summ_local is not None:
++            v += [self.summ_local[i, hb] for i in range(self.summ_local.shape[0])]
++        return v
++
+     def write_sketch_rows(self, hb: int, parts: list[torch.Tensor]) -> None:
+         with torch.cuda.stream(self.disk_stream):
+             try:
+@@ -659,6 +713,8 @@ class TierRuntime:
+                     q, scale = self.sketch_rows_view(l, hb)
+                     q.copy_(parts[2 * l])
+                     scale.copy_(parts[2 * l + 1])
++                for i, t in enumerate(self._summ_views(hb)):  # KVSHRINK-SHELF
++                    t.copy_(parts[2 * self.L + i])
+             finally:
+                 self.disk_stream.synchronize()
+ 
+@@ -667,6 +723,7 @@ class TierRuntime:
+         for l in range(self.L):
+             q, s_ = self.sketch_rows_view(l, 0)
+             out += [torch.empty(q.shape, dtype=q.dtype), torch.empty(s_.shape, dtype=s_.dtype)]
++        out += [torch.empty(t.shape, dtype=t.dtype) for t in self._summ_views(0)]  # KVSHRINK-SHELF
+         return out
+ 
+     def mamba_slot_parts(self, slot: int) -> list[torch.Tensor]:
+@@ -703,6 +760,40 @@ class TierRuntime:
+             return {}
+         return {"reuse": self.batch_reuse[:nreq], "topk_store": store, "slots": self.batch_slots[:nreq]}
+ 
++    def local_merge(self, layer_name, part0, part, query, output, kv, req_start: int, scale, max_q: int):
++        """KVSHRINK-LOCAL: summary rows for the blocks window_part dropped (part0 = original slice, part = compacted)."""
++        if not getattr(self, "summ_on", False) or self.summ_local is None or part is part0:
++            return
++        li = self.local_index.get(layer_name)
++        if li is None:
++            return
++        sl = part0.seq_lens
++        n = sl.shape[0]
++        bt = part0.block_table[:n]
++        slots = self.batch_slots[req_start: req_start + n]
++        W = bt.shape[1]
++        b = self.barange[:W][None, :]
++        full = (b + 1) * self.BS <= sl[:, None]
++        freed = (b >= self.sink_blocks) & (b < self.freed_upto.index_select(0, slots)[:, None])
++        drop = full & ((bt == 0) | freed)
++        hbt = torch.where(drop, self._host_bt(bt, slots), torch.full_like(bt, -1)).contiguous()
++        t0, t1 = part.token_start, part.token_end
++        _summ.local_merge(query[t0:t1], output[t0:t1], part.query_start_loc, part.seq_lens, sl, kv,
++                          part.block_table, hbt, self.summ_local[li], self.summ_ws, scale, max_q)
++
++    def summary_merge(self, layer_name, part, query, output, st_kv, st_bt, idx, n_valid, scale, ksel, win,
++                      lse=None):
++        """KVSHRINK-SUMMARY: merge one row per unpicked eligible block into the decode slice's attention output."""
++        lg = self.layers.get(layer_name)
++        if lg is None or not self.summ_on or idx is None:
++            return
++        nreq = idx.shape[0]
++        slots = self.batch_slots[:nreq]
++        hbt = self._host_bt(part.block_table[:nreq], slots)
++        t0, t1 = part.token_start, part.token_end
++        _summ.summ_merge(query[t0:t1], output[t0:t1], part.query_start_loc, idx, n_valid, part.seq_lens[:nreq],
++                         st_kv, st_bt, hbt, self.summ_stats[lg[0]], self.summ_ws, scale, ksel, win, lse=lse)
++
+     def gather(self, slot_l: int, group: int, kv, block_table, seq_lens, idx, n_valid, st_kv, st_bt,
+                ref_gather=None):
+         nreq = idx.shape[0]
+@@ -794,7 +885,7 @@ class TierRuntime:
+                     if self.host4:
+                         h4d.append(d); h4s.append(st["host"][b])
+                     else:
+-                        self.pf_kv[d].copy_(self.mirror.host[l, st["host"][b]], non_blocking=True)
++                        self.pf_kv[d].copy_(self.mirror.host[l][st["host"][b]], non_blocking=True)
+                     self.stats["prefill_staged_blocks"] += 1
+                 else:
+                     res_src.append(int(cpu_bt[r, b])); res_dst.append(d)
+@@ -1103,7 +1194,7 @@ class TierRuntime:
+         s.wait_stream(torch.cuda.current_stream(self.dev))
+         with torch.cuda.stream(s):
+             for h0, i0, n in p["x_runs"]:
+-                self.s5_land[i0:i0 + n].copy_(self.mirror.host[l, h0:h0 + n], non_blocking=True)
++                self.s5_land[i0:i0 + n].copy_(self.mirror.host[l][h0:h0 + n], non_blocking=True)
+         ev = torch.cuda.Event()
+         ev.record(s)
+         self._s5_pf = {"l": l, "rid": p["rid"], "step": self.stats["steps"], "ev": ev}
+@@ -1925,8 +2016,8 @@ class HostTierConnector(KVConnectorBase_V1, SupportsHMA):
+             max_reqs = int(vllm_config.scheduler_config.max_num_seqs)
+             spec = self._kvc.kv_cache_groups[g].kv_cache_spec
+             nsparse = len(sparse_layer_ids())
+-            row = spec.num_kv_heads * host_row_width(2 * (spec.head_size + 4))  # host bytes per token (2080 / 1088 B)
+-            self.hc = HostCache(host_pool_blocks(max_len, max_reqs, self.bs, row * self.bs * nsparse,
++            rows = spec.num_kv_heads * sum(host_widths(sparse_layer_ids(), 2 * (spec.head_size + 4)))  # KVSHRINK
++            self.hc = HostCache(host_pool_blocks(max_len, max_reqs, self.bs, rows * self.bs,
+                                                  check_ram=False))  # == TierRuntime.HB
+             _HOST_CACHE = self.hc
+             global _MAMBA_HOST
+@@ -2874,3 +2965,9 @@ class HostTierConnector(KVConnectorBase_V1, SupportsHMA):
+ 
+     def wait_for_save(self):
+         return None
++# KVSHRINK-SK2
++# KVSHRINK-PERLAYER
++# KVSHRINK-SUMMARY
++# KVSHRINK-LOCAL
++# KVSHRINK-SHELF
++# KVSHRINK-FAST
+diff --git a/sparsekv/triton_ops.py b/sparsekv/triton_ops.py
+index ef4235f..6c4995c 100644
+--- a/sparsekv/triton_ops.py
++++ b/sparsekv/triton_ops.py
+@@ -84,6 +84,47 @@ def _write_sketch4_kernel(key_ptr, sk0, sk1, slot_ptr, basis_ptr, q8_ptr, sc_ptr
+     tl.store(sc_ptr + slot * HKV + h, s.to(tl.float16), mask=ok)
+ 
+ 
++@triton.jit
++def _write_sketch2_kernel(key_ptr, sk0, sk1, slot_ptr, basis_ptr, q8_ptr, sc_ptr, T, DUMMY,
++                          HKV: tl.constexpr, R: tl.constexpr, D: tl.constexpr, BLOCK_TT: tl.constexpr,
++                          BLOCK_D: tl.constexpr):
++    # KVSHRINK-SK2 int2 sketch: odd levels {-3,-1,1,3} * amax/3; byte j = dims j, j+R/4, j+R/2, j+3R/4 (2 bits each)
++    R4: tl.constexpr = R // 4
++    pt = tl.program_id(0)
++    h = tl.program_id(1)
++    t = pt * BLOCK_TT + tl.arange(0, BLOCK_TT)
++    ok = t < T
++    rr = tl.arange(0, R4)
++    z0 = tl.zeros([BLOCK_TT, R4], dtype=tl.float32)
++    z1 = tl.zeros([BLOCK_TT, R4], dtype=tl.float32)
++    z2 = tl.zeros([BLOCK_TT, R4], dtype=tl.float32)
++    z3 = tl.zeros([BLOCK_TT, R4], dtype=tl.float32)
++    for d0 in tl.static_range(0, D, BLOCK_D):
++        dd = d0 + tl.arange(0, BLOCK_D)
++        k = tl.load(key_ptr + t.to(tl.int64)[:, None] * sk0 + h * sk1 + dd[None, :], mask=ok[:, None], other=0.0)
++        k = k.to(tl.float32)
++        bb = basis_ptr + h * R * D + dd[None, :]
++        z0 += tl.dot(k, tl.trans(tl.load(bb + rr[:, None] * D)), input_precision="ieee")
++        z1 += tl.dot(k, tl.trans(tl.load(bb + (rr + R4)[:, None] * D)), input_precision="ieee")
++        z2 += tl.dot(k, tl.trans(tl.load(bb + (rr + 2 * R4)[:, None] * D)), input_precision="ieee")
++        z3 += tl.dot(k, tl.trans(tl.load(bb + (rr + 3 * R4)[:, None] * D)), input_precision="ieee")
++    ss = tl.sum(z0 * z0, 1) + tl.sum(z1 * z1, 1) + tl.sum(z2 * z2, 1) + tl.sum(z3 * z3, 1)
++    s = 0.498 * tl.sqrt(ss / R)  # levels (2c-3)*s = +-0.5/1.5 x (0.996 rms): Gaussian-MSE step (kvshrink study)
++    s16 = s.to(tl.float16)
++    sf = s16.to(tl.float32)
++    inv = tl.where(sf > 0, 0.5 / sf, 0.0)
++    c0 = tl.minimum(tl.maximum(libdevice.floor(z0 * inv[:, None]) + 2.0, 0.0), 3.0).to(tl.int32)
++    c1 = tl.minimum(tl.maximum(libdevice.floor(z1 * inv[:, None]) + 2.0, 0.0), 3.0).to(tl.int32)
++    c2 = tl.minimum(tl.maximum(libdevice.floor(z2 * inv[:, None]) + 2.0, 0.0), 3.0).to(tl.int32)
++    c3 = tl.minimum(tl.maximum(libdevice.floor(z3 * inv[:, None]) + 2.0, 0.0), 3.0).to(tl.int32)
++    packed = c0 + c1 * 4 + c2 * 16 + c3 * 64
++    packed = tl.where(packed > 127, packed - 256, packed)
++    slot = tl.load(slot_ptr + t, mask=ok, other=-1).to(tl.int64)
++    slot = tl.where(slot < 0, DUMMY, slot)
++    tl.store(q8_ptr + slot[:, None] * (HKV * R4) + h * R4 + rr[None, :], packed.to(tl.int8), mask=ok[:, None])
++    tl.store(sc_ptr + slot * HKV + h, s16, mask=ok)
++
++
+ @triton.jit
+ def _write_sketch_kernel(key_ptr, sk0, sk1, slot_ptr, basis_ptr, q8_ptr, sc_ptr, T, DUMMY,
+                          HKV: tl.constexpr, R: tl.constexpr, D: tl.constexpr, BLOCK_TT: tl.constexpr,
+@@ -121,7 +162,8 @@ def write_sketch(key, slot_mapping, basis_l, sk_q8, sk_scale):
+     assert key.stride(2) == 1 and sk_q8.is_contiguous() and sk_scale.is_contiguous()
+     basis_l = basis_l.contiguous()
+     BLOCK_TT = 16
+-    kern = _write_sketch4_kernel if sk_q8.shape[-1] == R // 2 else _write_sketch_kernel
++    kern = (_write_sketch2_kernel if sk_q8.shape[-1] == R // 4 else
++            _write_sketch4_kernel if sk_q8.shape[-1] == R // 2 else _write_sketch_kernel)
+     kern[(triton.cdiv(T, BLOCK_TT), Hkv)](
+         key, key.stride(0), key.stride(1), slot_mapping, basis_l, sk_q8, sk_scale, T, sk_q8.shape[0] - 1,
+         HKV=Hkv, R=R, D=D, BLOCK_TT=BLOCK_TT, BLOCK_D=64, num_warps=4)
+@@ -190,6 +232,23 @@ def _q_rows(qn_ptr, qs_ptr, q0, ql, L, h, m, kk, HQ: tl.constexpr, G: tl.constex
+ @triton.jit
+ def _load_k(sk_ptr, sks_ptr, slot, tok_ok, h, kk, HKV: tl.constexpr, R: tl.constexpr, MASKED: tl.constexpr,
+             SK4: tl.constexpr = False):
++    if SK4 == 2:
++        # KVSHRINK-SK2: int2 rows -> [BLOCK_T, R], flat f = j*4 + u*2 + v holds dim j + R/4*(2v+u) (see _perm_dims)
++        R4: tl.constexpr = R // 4
++        k4 = tl.arange(0, R4)
++        if MASKED:
++            b = tl.load(sk_ptr + slot[:, None] * (HKV * R4) + h * R4 + k4[None, :], mask=tok_ok[:, None], other=0)
++            zs = tl.load(sks_ptr + slot * HKV + h, mask=tok_ok, other=0.0).to(tl.float32)
++        else:
++            b = tl.load(sk_ptr + slot[:, None] * (HKV * R4) + h * R4 + k4[None, :])
++            zs = tl.load(sks_ptr + slot * HKV + h).to(tl.float32)
++        x = b.to(tl.int32)
++        a0 = ((x & 3) * 2 - 3).to(tl.int8)
++        a1 = (((x >> 2) & 3) * 2 - 3).to(tl.int8)
++        a2 = (((x >> 4) & 3) * 2 - 3).to(tl.int8)
++        a3 = (((x >> 6) & 3) * 2 - 3).to(tl.int8)
++        k = tl.reshape(tl.join(tl.join(a0, a1), tl.join(a2, a3)), [b.shape[0], R])
++        return k, zs
+     if SK4:
+         # S4 int4 rows: unpack to [BLOCK_T, R] in interleaved order (dim j, dim j + R/2, ...); the query rows are
+         # loaded with the same permutation (_perm_dims), so the dot product is unchanged.
+@@ -216,6 +275,8 @@ def _load_k(sk_ptr, sks_ptr, slot, tok_ok, h, kk, HKV: tl.constexpr, R: tl.const
+ @triton.jit
+ def _perm_dims(kk, R: tl.constexpr, SK4: tl.constexpr):
+     """Query-row dim order matching _load_k (identity for int8 sketches)."""
++    if SK4 == 2:
++        return (kk // 4) + (R // 4) * (2 * (kk % 2) + (kk // 2) % 2)
+     if SK4:
+         return (kk // 2) + (kk % 2) * (R // 2)
+     return kk
+@@ -613,7 +674,7 @@ def select(query, query_start_loc, seq_lens, block_table, sk_q8, sk_scale, basis
+     Tq, Hq, D = query.shape
+     nreq = seq_lens.shape[0]
+     Hkv, R, _ = basis_l.shape
+-    SK4 = sk_q8.shape[-1] == R // 2   # S4 int4 sketch (packed two dims per byte)
++    SK4 = 2 if sk_q8.shape[-1] == R // 4 else sk_q8.shape[-1] == R // 2   # S4 int4 / KVSHRINK-SK2 int2
+     cfg = dict(CFG, **CFG4) if SK4 else CFG
+     G = Hq // Hkv
+     C = ksel + sink + win
+@@ -711,7 +772,7 @@ def select_suffix(query, q_lens, seq_lens_host, seq_lens, block_table, sk_q8, sk
+     Tq, Hq, D = query.shape
+     nreq = len(q_lens)
+     Hkv, R, _ = basis_l.shape
+-    SK4 = sk_q8.shape[-1] == R // 2
++    SK4 = 2 if sk_q8.shape[-1] == R // 4 else sk_q8.shape[-1] == R // 2
+     G = Hq // Hkv
+     C = ksel + sink + win
+     assert max(q_lens) <= win and sum(q_lens) == Tq, (q_lens, win, Tq)
+@@ -854,3 +915,4 @@ def gather_rows(kv, block_table, idx, n_valid, staging_kv, staging_bt, tokb=16):
+         st32, st32.stride(0), st32.stride(1), st32.stride(2),
+         block_table, block_table.stride(0), staging_bt, staging_bt.stride(0), idx, idx.stride(0), n_valid,
+         HKV=Hkv, BS_=BS, WMAIN=WMAIN, WTAIL=WTAIL, WTAIL_PAD=_next_pow2(max(WTAIL, 1)), TOKB=tokb, num_warps=4)
++# KVSHRINK-SK2
